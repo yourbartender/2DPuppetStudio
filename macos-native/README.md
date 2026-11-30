@@ -1,13 +1,22 @@
 # Puppet Studio (Native macOS Swift)
 
-A high-performance, zero-dependency native macOS application built with Swift and SwiftUI. It tracks **hands**, **body pose**, and **face landmarks & expressions** using Apple's Neural Engine via the `Vision` + `AVFoundation` frameworks, drives a real-time **2D Puppet Animator**, imports **Photoshop (.PSD)** layered characters, and broadcasts normalized **OSC (Open Sound Control) over UDP**.
+A high-performance, zero-dependency native macOS application built with Swift and SwiftUI. It tracks **hands**, **body pose**, and **face landmarks & expressions** using Apple's Neural Engine via the `Vision` + `AVFoundation` frameworks, drives a real-time **2D Puppet Animator** (`60 FPS`), imports **Photoshop (`.PSD`)** layered characters, streams **Character-Only NDI Video Output (with Alpha)**, and broadcasts normalized **OSC (Open Sound Control) over UDP**.
 
 ---
 
-## Quick Start (Build & Run)
+## Quick Start (Download or Build & Run)
 
+### Option 1: Prebuilt GitHub Release
+Download `Puppet-Studio-v1.0.0-macOS-Native.zip` from the repository's **Releases** page, unzip **Puppet Studio.app**, and run:
 ```bash
-# Build the native macOS .app bundle (release mode)
+# If macOS Gatekeeper warns on first open of an ad-hoc signed GitHub download:
+xattr -cr "/path/to/Puppet Studio.app"
+open "/path/to/Puppet Studio.app"
+```
+
+### Option 2: Build from Source (`macOS 14+`)
+```bash
+# Build the native macOS .app bundle (release mode, ad-hoc codesigned)
 ./macos-native/build-app.sh
 
 # Launch Puppet Studio
@@ -18,127 +27,108 @@ open "macos-native/build/Puppet Studio.app"
 
 ## Key Features & Capabilities
 
-### 1. Photoshop (.PSD) Multi-Layer Import & Character Creation (⌘N)
-* **Photoshop & Procreate (.PSD) Zero-Dependency Importer**:
-  * Direct binary parser for RGB 8-bit PSD files with PackBits RLE decompression.
-  * Automatic boundary trimming of transparent margins for each layer.
-  * Intelligent multilingual layer-to-slot auto-mapping (Finnish & English: `Pää`, `Vartalo`, `Olkavarsi`, `Kyynärvarsi`, `Kämmen`, `Reisi`, `Sääri`, `Jalkaterä`, `Silmä`, `Suu`, etc.).
-  * **Smart Joint & Pin Solver**: Automatically derives exact joint anchors (Neck mount, eye pupils, eyebrow warp, mouth visemes, and shoulder sockets) directly from layer overlaps on your Photoshop canvas!
-* **New Puppet Workflow (⌘N)**:
-  * Unified character creation dialog: **Import Layered Photoshop (.PSD)**, **Import Paper Puppet Sprite Sheet**, or **Start Blank Human Rig**.
+### 1. Photoshop (`.PSD`) Multi-Layer Import & Character Creation (`⌘N`)
+* **Photoshop & Procreate (`.PSD`) Zero-Dependency Importer**:
+  * Direct binary parser for 8-bit RGB multi-layer `.psd` files (PackBits RLE & Raw channels with clean straight alpha).
+  * Automatic boundary trimming of transparent margins for each layer plus **1:1 canvas scale calibration** (`partWidthScale`, `partHeightScale`, `handScale`).
+  * Intelligent multilingual layer-to-slot auto-mapping (Finnish & English UTF-8 names: `Pää`, `Vartalo`, `Olkavarsi`, `Kyynärvarsi`, `Kämmen`, `Kämmenselkä`, `Reisi`, `Sääri`, `Jalkaterä`, `Silmä`, `Suu`, `Häntä`, etc.).
+  * **Multi-Slot Sharing & Remembered PSD**: Assign one PSD layer to multiple slots (e.g., sharing a mouth across visemes) and reopen the remembered PSD without re-picking the file.
+  * **Smart Joint & Pin Solver**: Automatically derives exact joint pivots (neck mount, pupils, brows, mouth visemes, shoulders, elbows, wrists, hips, knees, ankles) from opaque pixel overlaps (`alpha > 48`) on your Photoshop canvas.
+* **New Puppet Workflow (`⌘N`)**:
+  * Start from **Import Layered Photoshop (`.PSD`)**, **Import Paper Puppet Sprite Sheet**, **Demo Character**, or **Blank Rig**.
 
-### 2. 2D Puppet Studio & Character Rigging
-* **Symmetrical Front-Facing Architecture**: Designed from the ground up for clean, anatomically balanced characters (humanoids, stylized characters, robots, fantasy rigs).
+### 2. 2D Puppet Studio, Free Transform & `IK M+R` Chains
+* **On-Stage Click-to-Select & Free Transform Box**:
+  * Click directly on any puppet body part on stage (pixel-alpha aware hit testing) to select it and drag to move, resize via 8 handles, rotate via the lollipop handle, or right-click to reorder layers front-to-back.
+* **Hierarchical `IK M+R` Articulation**:
+  * Toggle **Children Follow Move** and **Children Follow Rotate** per bone chain (`Torso → Head / Pelvis / Upper Arm → Forearm → Hand` and `Pelvis → Thigh → Shin → Foot`).
 * **Paper Puppet Sheet Auto-Slicer & AI Guide**:
-  * One-click import of traditional cut-out sprite sheets (transparent PNG/WebP or solid black/custom backgrounds).
-  * Automatically segments artwork into isolated body-part islands via connected-component analysis.
-  * Interactive slot assignment modal with sequential mapping.
-  * Built-in prompt generator with copy-paste prompts tailored for AI image generators (Midjourney, DALL-E, etc.).
-* **3-Part Legs & Articulated Limbs**:
-  * Full support for 3-part legs (**Thigh**, **Shin / Lower Leg**, and **Foot / Shoe**), 2-part limbs, or 1-piece limbs.
-  * Automatic ground-tilt alignment for feet and shoes based on shin angle.
-* **Per-Part Dimensions & Free Transform**:
-  * Independent **Width** and **Height** multipliers for every limb segment, torso, pelvis, and head overlay.
-  * Rotation angle controls with numeric input and slider adjustments.
-  * Horizontal and Vertical flipping per part (allowing left limbs/shoes to mirror right limbs seamlessly).
-  * Free Transform box directly on the stage canvas.
-* **IK Hierarchical Articulation**:
-  * `Follow Children on Move` and `Follow Children on Rotate` toggles per bone chain.
+  * One-click import of cut-out sprite sheets with perimeter flood-fill background removal and connected-component island segmentation.
+* **3-Part Limbs & Articulated Full Body**:
+  * Full support for **Thigh / Shin / Foot**, **Upper Arm / Forearm / Hand / Hand (Back)**, **Pelvis**, and swaying **Tail**, with ground-tilt foot alignment.
 * **Interactive Canvas Pin Editor**:
-  * Zoom from **100% to 450%** with smooth drag-to-pan.
-  * Yellow active-pin highlighting, drag handles, and **arrow-key micro-nudging**.
-  * **Double-click any pin** to instantly snap it back to its anatomical default.
-  * Tag label visibility toggle (`Tags On` / `Tags Hidden`) to declutter dense facial features.
-* **Character Package Persistence & Undo/Redo**:
-  * **Save Character Package (⌘S)**: Exports a self-contained `.puppet.json` bundle with embedded base64 graphics, pin coordinates, and layer orders.
-  * **Export Rig Only (⌥⌘S)**: Exports a lightweight coordinates-only `.puppet.json` file.
-  * **Load Character / Rig (⌘O)**: Import existing character packages or rig presets.
-  * Debounced 350 ms background autosaving for 60 FPS slider interactions.
-  * Full **Undo (⌘Z)** and **Redo (⇧⌘Z)** stack for all pin moves and sprite replacements.
-* **Front-to-Back Layer Depth Ordering**:
-  * Reorderable layer stack allowing limbs, accessories, and shoes to render cleanly in front of or behind the torso and pelvis.
+  * Zoom **100%–450%** with smooth pan, yellow active-pin highlight, **arrow-key micro-nudging**, and **double-click** to reset any pin to default coordinates.
+* **Cross-Platform `.puppet.json` Persistence & Undo/Redo**:
+  * **Save Character Package (`⌘S`)**: Self-contained `.puppet.json` with embedded base64 PNGs, pins, transforms, and layer stack — 100% compatible with the Windows/macOS/Linux Electron build.
+  * **Export Rig Only (`⌥⌘S`)**, **Load Character / Rig (`⌘O`)**, debounced `350 ms` background autosave, and full **Undo (`⌘Z`) / Redo (`⇧⌘Z`)**.
 
-### 2. Inverse Kinematics (IK) & Natural Arm Motion
-* **2-Bone Outward IK**: Solves shoulder-to-elbow and elbow-to-wrist kinematics with natural outward elbow bias.
-* **Camera Pose Elbow Alignment**: Circle-intersection IK solutions test dynamically against real-time body pose elbow vectors. Raising hands above or beside the head bends elbows naturally outward/up rather than collapsing into the torso.
-* **Limb Proportions Control**: Sliders for Character Scale, Hand Scale, Arm Length & Thickness, and Leg Length & Thickness prevent limbs from stretching into distorted shapes.
+### 3. Natural Outward 2-Bone Inverse Kinematics (IK) & Legs
+* **Outward 2-Bone IK**: Matches circle-intersection elbow candidates against the user's camera pose elbow vector via dot product so raising hands near the head or ears bends elbows naturally outward/up rather than collapsing inward.
+* **Ground-Anchored & Lifted Legs**: Keeps feet anchored to the floor during normal crouch/sway, and lifts/kicks naturally when raising legs in front of the camera.
 
-### 3. Face, Wink, Brow & Speech Tracking
-* **Glasses & Beard Resilient**: Facial expressions and 2.5D head turn/tilt are normalized by Inter-Ocular Distance (rigid skull distance between eye centers) rather than the jaw contour.
-* **Single-Eye Wink vs. Bilateral Blink**:
-  * Combines tilt-compensated Eye Aspect Ratio (EAR) asymmetry with per-side Brow-to-Eye compression.
-  * Classifies single-eye winks cleanly while clamping the open eye to 0%, preventing sympathetic squints.
-  * Squashed open-eye blink fallback when dedicated closed-eye sprites are not provided.
-* **Independent Eyebrow Tracking**: Left and right eyebrow arching, frowning, and winking with 2.5D depth parallax.
-* **Speech Visemes & Mouth Shapes**: Detects mouth open height and smile/pucker width, mapping speech dynamically into viseme sprites (`Neutral`, `Ah`, `Oh`, `Ee`/`Smile`) with hybrid sprite-swap and jaw-warp options.
-* **One-Click Neutral Calibration**: Look at the camera with a relaxed posture and click **"Calibrate Neutral Face"** to zero personal baselines.
+### 4. Face, Wink, Brow & Speech Tracking
+* **Glasses & Beard Resilient**: Normalizes expressions and 2.5D head pose by skull-referenced Inter-Ocular Distance (IOD) and vertical skull height rather than jawline contour.
+* **Single-Eye Wink vs. Bilateral Blink**: Combines tilt-compensated Eye Aspect Ratio (EAR) asymmetry with per-side brow compression and suppresses sympathetic blinks on the open eye.
+* **Speech Visemes & 24-Strip Jaw Warp**: Maps speaking mouth shapes dynamically to `Neutral`, `Ah`, `Oh`, and `Smile / Ee` with hybrid sprite swapping and jaw stretch.
+* **Live Calibration & `3s Pose` Countdown**: Instant **Calibrate** button plus **`3s Pose`** hands-free countdown timer.
 
-### 4. Hand Tracking & Palm Orientation
-* **Outlier & False-Positive Rejection**: Hand candidate gating requires $\ge 11$ confident joints and enforces anatomical body reach gating ($\le 0.74$ screen distance from shoulders), rejecting false detections on room mouldings or ceiling edges.
-* **3D Palm Orientation**: Detects palm facing camera vs. back-of-hand. Flipping the hand mirrors the thumb along the hand's local coordinate axis without twisting or mirroring pointing direction.
+### 5. Hand Tracking & Local-Axis Palm Orientation
+* **Outlier & False-Positive Rejection**: Hand candidate gating requires $\ge 11$ confident joints ($\ge 0.34$ average confidence) and enforces $\le 0.78$ distance from shoulders, plus smooth hold-and-glide recovery when tracking temporarily drops.
+* **Local-Axis Palm Flip & Back-of-Hand Swap**: Detects palm facing camera vs. back-of-hand orientation, swaps in `L/R Hand (Back)` (`Kämmenselkä`) if present, or flips along the local finger axis without twisting pointing direction.
 
-### 5. Multi-Mode Stage & Video Keying
-* **View Modes**:
-  * **Split: Camera + Puppet**: Side-by-side view for monitoring tracking alongside the live character.
-  * **2D Puppet Studio**: Full rigging and editing workspace with interactive canvas, pin telemetry, and layer ordering.
-  * **Full Stage Preview**: Full-window puppet view with a collapsible camera picture-in-picture preview.
-  * **Clean Feed**: Toggle off all UI overlays for clean screen capture or broadcasting.
-* **Stage Backgrounds**: Switch between **Dark Stage**, **Clean White Stage**, **Chroma Green**, and **Chroma Blue** for live chroma keying into OBS Studio, TouchDesigner, Vuo, Resolume, or Max/MSP.
+### 6. Character-Only NDI Video Output & Input Sources
+* **Live Camera, Video File & Still Photo Inputs**: Switch directly between **Camera**, **Video** (`.mp4`/`.mov`), and **Photo** (`.png`/`.jpg`) reference inputs.
+* **Direct NDI Streaming (`NDI Out`)**:
+  * Streams `1280×720` live character-only video to **OBS Studio**, **TouchDesigner**, **Resolume**, or **NDI Video Monitor**.
+  * Header mode selector: **Transparent (Alpha BGRA)** (straight alpha for compositing directly over backgrounds/paintings), **Match Stage Background**, **Chroma Green**, or **Solid White**.
+  * Dynamically loads `/usr/local/lib/libndi.dylib` (NDI Runtime / NDI Tools) at runtime with zero compile-time SDK dependency.
+* **4 Workspace Modes**: `Split: Camera + Puppet`, `2D Puppet Studio`, `Full Stage Preview` (with Clean Feed & collapsible Camera PiP), and `Camera & OSC`.
 
-### 6. Low-Latency OSC Broadcasting
-* Broadcasts bundled or per-landmark float coordinates over UDP socket (configurable IP and port, default `127.0.0.1:9000`).
-* Compatible with standard MediaPipe / VMC OSC naming conventions (`/hand/L/...`, `/hand/R/...`, `/pose/...`, `/face/...`).
-* Send rate throttle slider ($10\text{ Hz}$ to $120\text{ Hz}$).
+### 7. Low-Latency UDP OSC Broadcasting
+* Broadcasts bundled, per-landmark, or axis-grouped float coordinates over UDP (`127.0.0.1:9000` default, up to `120 Hz`) using `/hand/L/...`, `/hand/R/...`, `/pose/...`, and `/face/...`.
 
 ---
 
 ## System Architecture
 
-```
+```text
 macos-native/
-├── Info.plist                     # App metadata, camera usage string, window restoration policies
-├── Package.swift                  # Swift Package Manager manifest (macOS 14+)
-├── build-app.sh                   # Release build & code-signing script
-├── README.md                      # Native app documentation
+├── Info.plist                       # App metadata, camera usage string, window restoration policies
+├── Package.swift                    # Swift Package Manager manifest (macOS 14+)
+├── build-app.sh                     # Release build & ad-hoc code-signing script
+├── README.md                        # Native app documentation
+├── Resources/                       # App icon & Aurora Fox bundled cutouts
 └── Sources/HandOSCNative/
-    ├── HandOSCNativeApp.swift     # App entry point, lifecycle & AppKit window persistence overrides
+    ├── HandOSCNativeApp.swift       # App entry point, lifecycle & AppKit window persistence overrides
     ├── Models/
-    │   ├── PuppetModel.swift      # Rig state, pins, layer ordering, presets, undo/redo & JSON persistence
-    │   └── TrackerSettings.swift  # Landmark models, calibration baseline & OSC preferences
+    │   ├── PuppetModel.swift        # Rig state, pins, layer stack, presets, undo/redo & .puppet.json I/O
+    │   ├── PSDImporter.swift        # Zero-dependency PSD parser, auto-matcher & 1:1 joint calibration
+    │   └── TrackerSettings.swift    # Landmark models, calibration baseline & OSC preferences
     ├── OSC/
-    │   └── OSCClient.swift        # UDP socket broadcasting for OSC packets
+    │   └── OSCClient.swift          # UDP socket broadcasting for OSC packets
+    ├── Output/
+    │   └── NDISenderService.swift   # Runtime libndi.dylib loader & straight-alpha BGRA video sender
     ├── Tracking/
-    │   ├── HolisticTracker.swift  # AVFoundation video capture, Apple Vision requests & smoothing
-    │   ├── GestureClassifier.swift# Face/wink measurements, 2.5D head pose, hand gestures & palm sign
-    │   └── OneEuroFilter.swift    # 1 Euro filter for landmark jitter reduction
+    │   ├── HolisticTracker.swift    # AVFoundation capture, Vision requests, video/photo feeds & smoothing
+    │   ├── GestureClassifier.swift  # Face/wink measurements, 2.5D head pose, gestures & palm sign
+    │   └── OneEuroFilter.swift      # 1 Euro filter for landmark jitter reduction
     └── UI/
-        ├── ContentView.swift      # Main container, navigation bar, OSC telemetry & split view
-        ├── CameraPreviewView.swift# Hardware-accelerated camera preview with skeleton overlays
-        └── PuppetStudioView.swift # 2-bone IK rendering, stage canvas, pin editor & rigging UI
+        ├── ContentView.swift        # Main container, workspace modes, NDI header controls & OSC UI
+        ├── CameraPreviewView.swift  # Hardware-accelerated camera preview with skeleton overlays
+        └── PuppetStudioView.swift   # Unified stage layout, Free Transform, 2-bone IK & pin editor
 ```
 
 ---
 
 ## Troubleshooting: macOS Camera Extensions & CoreMediaIO
 
-If the camera fails to start or the app becomes unresponsive on launch:
+If your webcam preview fails to start or hangs on launch:
 
 1. **Stuck Virtual Camera Extension (OBS / NDI / Elgato)**:
-   * Third-party virtual camera extensions (e.g. `com.obsproject.obs-studio.mac-camera-extension` or legacy DAL plugins in `/Library/CoreMediaIO/Plug-Ins/DAL/`) can occasionally lock macOS's `CoreMediaIO` daemon in a Mach IPC trap. When this occurs, even Apple's built-in **Photo Booth** or **FaceTime** will hang on launch.
+   * Third-party virtual camera extensions (e.g. `com.obsproject.obs-studio.mac-camera-extension` or legacy DAL plugins in `/Library/CoreMediaIO/Plug-Ins/DAL/`) can occasionally lock macOS's `CoreMediaIO` daemon in a Mach IPC trap.
    * **Fix (Recommended)**: Restart your Mac to clear all kernel Mach IPC ports.
    * **Quick Terminal Fix (Without Reboot)**:
      ```bash
      sudo killall -9 UVCAssistant appleh13camerad cameracaptured com.apple.cmio.registerassistantservice com.obsproject.obs-studio.mac-camera-extension
      ```
-2. **Disable Unused Camera Extensions**:
-   * Go to **System Settings → General → Login Items & Extensions → Camera Extensions** and turn off OBS Virtual Camera when not in use.
-3. **Camera Permissions**:
-   * Ensure HandOSC Native is granted access in **System Settings → Privacy & Security → Camera**.
+2. **Camera Permissions**:
+   * Ensure **Puppet Studio** is enabled under **System Settings → Privacy & Security → Camera**.
 
 ---
 
 ## Roadmap
 
-* **Syphon / NDI Output**: Native Syphon and NDI video server output directly from the puppet stage.
-* **Animation Timeline & Recording**: Direct-to-disk video capture (`.mp4` / ProRes with alpha) and keyframe timeline recording.
-* **Electron / Cross-Platform Port**: Windows/PC build utilizing MediaPipe / ONNX runtime.
+* [x] **Character-Only NDI Video Output (Alpha BGRA & Chroma)** via runtime `libndi.dylib` detection (`Output/NDISenderService.swift`).
+* [x] **Cross-Platform Windows / Linux / macOS Electron Port** (`electron/` + `src/`) sharing the same `.puppet.json` rig format.
+* [ ] **Syphon GPU Texture Output (macOS)** alongside NDI.
+* [ ] **Animation Timeline & Recording**: Direct-to-disk video capture (`.mp4` / ProRes with alpha) and keyframe timeline recording.

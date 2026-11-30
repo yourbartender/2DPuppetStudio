@@ -8,17 +8,18 @@ Both builds share the exact same **`.puppet.json`** character package format so 
 
 ## Workspace Targets
 
-* **`macos-native/` — Native macOS Application (Swift & SwiftUI — Apple Silicon / Intel)**:
+* **`macos-native/` — Native macOS Application (Swift & SwiftUI — Apple Silicon arm64, macOS 14+)**:
   * Zero external dependencies — pure Swift, AppKit, SwiftUI, AVFoundation, and Apple Vision.
   * Direct Apple Neural Engine hardware acceleration for sub-millisecond hand, pose, and face inference.
-  * Full **2D Puppet Studio** with Photoshop (`.PSD`) multi-layer character import (multi-slot sharing + remembered PSD), Paper Puppet Sheet auto-slicing, 3-part limb rigging, outward 2-bone Inverse Kinematics (IK), local-axis palm flip & back-of-hand swap (`L/R Hand (Back)`), speech visemes, and independent wink/brow tracking.
+  * Full **2D Puppet Studio** with Photoshop (`.PSD`) multi-layer character import (`1:1` proportion calibration, multi-slot sharing + remembered PSD), Paper Puppet Sheet auto-slicing, on-stage click-to-select & Free Transform handles, hierarchical `IK M+R` bone chains, 3-part limb rigging, outward 2-bone Inverse Kinematics (IK), local-axis palm flip & back-of-hand swap (`L/R Hand (Back)`), speech visemes, and independent wink/brow tracking.
   * **Character-Only NDI Video Output** (`BGRA` straight transparent alpha, Match Stage Background, Chroma Green, or Solid White) via runtime NDI detection (`/usr/local/lib/libndi.dylib`).
   * **Live Camera, Video File (`.mp4`/`.mov`), and Still Photo (`.png`/`.jpg`)** tracking input with smooth tracking-loss glide-to-neutral.
   * Low-latency UDP OSC packet streaming (default `127.0.0.1:9000`).
   * See [macos-native/README.md](macos-native/README.md) for native macOS architecture details.
 * **`electron/` & `src/` — Cross-Platform Desktop App (Windows PC, Linux & macOS — React 19, Vite, MediaPipe)**:
-  * Full **2D Puppet Studio** parity for PC/Windows, Linux, and macOS: live 60 FPS HTML5 Canvas puppet stage, 4 workspace modes (`Split: Camera + Puppet`, `2D Puppet Studio`, `Full Stage Preview` with Clean Feed & collapsible Camera PiP, and `Camera & OSC`), Photoshop `.PSD` multi-layer importer, Paper Puppet Sheet auto-slicer, interactive Pin Rigging editor, outward 2-bone Arm/Leg IK, local-axis palm flip & back-of-hand swap, 52 ARKit blendshape visemes/winks, Live Camera / Video / Photo reference input, Undo/Redo, IndexedDB autosave, and **100% `.puppet.json` compatibility** with `macos-native/`.
-  * Offline MediaPipe Hand Gesture, Full-Body Pose, and 478-point Face + 52 ARKit Blendshapes models bundled locally with WASM runtime (no internet required).
+  * Full **2D Puppet Studio** parity for PC/Windows, Linux, and macOS: live 60 FPS HTML5 Canvas puppet stage, 4 workspace modes (`Split: Camera + Puppet`, `2D Puppet Studio`, `Full Stage Preview` with Clean Feed & collapsible Camera PiP, and `Camera & OSC`), Photoshop `.PSD` multi-layer importer (`1:1` proportion calibration + UTF-8 Finnish/English support), Paper Puppet Sheet auto-slicer, PNG-alpha stage click-to-select + Free Transform overlay, hierarchical `IK M+R` bone chains, interactive Pin Rigging editor, outward 2-bone Arm/Leg IK, local-axis palm flip & back-of-hand swap, 52 ARKit blendshape visemes/winks, Live Camera / Video / Photo reference input, Undo/Redo, IndexedDB autosave, and **100% `.puppet.json` compatibility** with `macos-native/`.
+  * **Character-Only NDI Video Output** (`Alpha BGRA`, `Match Stage Background`, `Chroma Green`, or `Solid White`) via cross-platform `koffi` FFI runtime detection.
+  * Offline MediaPipe Hand Gesture, Full-Body Pose, and 478-point Face + 52 ARKit Blendshapes models bundled locally with WASM runtime (automatic GPU → CPU fallback, no internet required).
   * Native UDP OSC broadcasting via Electron bridge.
   * See [ELECTRON.md](ELECTRON.md) for detailed Windows, Linux, and macOS Electron documentation.
 
@@ -40,7 +41,18 @@ Both builds share the exact same **`.puppet.json`** character package format so 
 
 ## Quick Start
 
-### Option A: Native macOS App (Recommended on Apple Silicon)
+### Option A: Prebuilt Downloads (GitHub Releases)
+Download the archive for your OS from the repository's **[Releases](https://github.com/yourbartender/2DPuppetStudio/releases)** page:
+* **macOS Native (Recommended on Apple Silicon)**: `Puppet-Studio-v1.0.0-macOS-Native.zip` → unzip **Puppet Studio.app**
+* **Windows 64-bit PC (Electron + MediaPipe)**: `Puppet-Studio-v1.0.0-Windows-PC-x64.zip` → unzip and launch **`Puppet Studio.exe`**
+* **macOS Electron (Apple Silicon)**: `Puppet-Studio-v1.0.0-macOS-Electron-arm64.zip` → unzip **Puppet Studio.app**
+
+> **macOS First Launch Note**: Because GitHub release zips use local ad-hoc signing (not Apple-notarized), if macOS Gatekeeper blocks opening a downloaded `.app`, clear its quarantine attribute in Terminal:
+> ```bash
+> xattr -cr "/path/to/Puppet Studio.app"
+> ```
+
+### Option B: Build Native macOS App from Source
 **Prerequisites**: macOS 14.0 (Sonoma) or macOS 15.0+ (Sequoia) and Xcode Command Line Tools (`xcode-select --install`).
 
 ```bash
@@ -53,7 +65,7 @@ open "macos-native/build/Puppet Studio.app"
 
 The build script compiles with release optimizations (`swift build -c release`), copies resources, strips extended attributes, and applies local ad-hoc code-signing so macOS camera permissions bind cleanly.
 
-### Option B: Windows PC, Linux & macOS (Electron + MediaPipe)
+### Option C: Build Windows PC, Linux & macOS (Electron + MediaPipe) from Source
 **Prerequisites**: Node.js 18+ (tested on Node 20–24) and npm.
 
 ```bash
@@ -64,7 +76,7 @@ npm install
 npm run start:electron
 ```
 
-To package standalone executables into `electron-release/`:
+To package standalone executables into `electron-release/` or zipped GitHub release archives into `release-zips/`:
 
 ```bash
 # Windows 64-bit (.exe)
@@ -76,6 +88,9 @@ npm run package:mac:intel
 
 # Linux 64-bit
 npm run package:linux
+
+# Build & zip all 3 GitHub release targets (macOS Native, macOS Electron, Windows PC)
+npm run package:releases
 ```
 
 ---
@@ -92,6 +107,9 @@ npm run package:linux
   * Start from **Import Photoshop (`.PSD`)**, **Slice Paper Puppet Sheet**, **Demo Character**, or **Blank Puppet**.
 
 ### 2. 2D Puppet Studio & Character Rigging
+* **On-Stage Click-to-Select, Free Transform & `IK M+R` Chains**:
+  * Click any body part directly on the puppet stage (pixel-alpha aware hit testing) to select, drag-move, corner/edge-resize, rotate via lollipop handle, or right-click to reorder layers and flip parts.
+  * Toggle **`IK M+R`** (`Children Follow Move` & `Children Follow Rotate`) so upper-arm or torso edits propagate cleanly down forearms, hands, thighs, shins, and feet.
 * **Paper Puppet Sheet Auto-Slicer**:
   * Import drawn or scanned character sheets (PNG/JPG/WebP) with perimeter flood-fill background removal (protecting white eyes/fur inside outlines), automatic connected-component slicing, and sheet generation from the current puppet.
 * **3-Part Limbs & Articulated Full Body**:
@@ -148,9 +166,9 @@ npm run package:linux
 Input Source: Live Webcam │ Reference Video (.mp4/.mov) │ Still Photo (.png/.jpg)
   │
   ├──► macOS Native (macos-native/)              ├──► Cross-Platform Electron (src/ + electron/)
-  │     ├── Apple Vision Neural Engine           │     ├── MediaPipe Offline WASM (GPU)
+  │     ├── Apple Vision Neural Engine           │     ├── MediaPipe Offline WASM (GPU/CPU)
   │     ├── SwiftUI Canvas & Metal Compositor    │     ├── 60 FPS HTML5 2D Canvas Stage
-  │     ├── NDI Out (Alpha BGRA / Chroma)        │     ├── Clean Feed + Chroma Key (OBS)
+  │     ├── NDI Out (Alpha BGRA / Chroma)        │     ├── NDI Out (Alpha BGRA) & Clean Feed
   │     └── Native UDP OSC Broadcaster           │     └── Electron Main UDP OSC Bridge
   │                                              │
   └──────────────────────┬───────────────────────┘
@@ -178,7 +196,7 @@ Input Source: Live Webcam │ Reference Video (.mp4/.mov) │ Still Photo (.png/
    npm install
    npx tsc --noEmit && npm run build:electron
    ```
-3. Build artifacts (`.build/`, `macos-native/build/`, `dist-electron/`, `electron-release/`) and local caches are automatically ignored by [`.gitignore`](.gitignore).
+3. Build artifacts (`.build/`, `macos-native/build/`, `dist-electron/`, `electron-release/`, `release-zips/`) and local caches are automatically ignored by [`.gitignore`](.gitignore).
 
 ---
 

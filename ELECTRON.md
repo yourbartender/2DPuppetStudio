@@ -1,8 +1,8 @@
 # Puppet Studio (Electron — Windows, Linux & macOS)
 
-Cross-platform desktop build of **Puppet Studio** powered by **React 19 + Vite + Electron + Google MediaPipe Vision (offline WASM)** with real UDP OSC sockets.
+Cross-platform desktop build of **Puppet Studio** powered by **React 19 + Vite + Electron + Google MediaPipe Vision (offline WASM)** with real UDP OSC sockets and runtime NDI alpha video streaming.
 
-Designed as a full cross-platform counterpart to `macos-native/` so **Windows / PC and Linux** users get the complete **2D Puppet Studio** experience and can load/save the exact same **`.puppet.json`** character files!
+Designed as a full cross-platform counterpart to `macos-native/` so **Windows / PC, Linux, and macOS** users get the complete **2D Puppet Studio** experience and load/save the exact same **`.puppet.json`** character files!
 
 ---
 
@@ -10,12 +10,14 @@ Designed as a full cross-platform counterpart to `macos-native/` so **Windows / 
 
 - **Full 2D Puppet Studio (60 FPS Canvas Engine)**:
   - **4 Workspace Modes**: `Split: Camera + Puppet`, `2D Puppet Studio`, `Full Stage Preview` (with Clean Feed & collapsible Camera PiP for OBS Window Capture / Chroma Key), and `Camera & OSC`.
-  - **Photoshop (`.PSD`) Multi-Layer Importer**: Zero-dependency client-side 8-bit RGB PackBits parser, multilingual English/Finnish slot auto-matcher (including `Kämmenselkä` → `L/R Hand (Back)`), multi-slot layer sharing, union-rect eye/mouth alignment, and automatic 1:1 joint pin rigging.
+  - **On-Stage Click-to-Select & Free Transform Overlay**: Click directly on any body part on stage (pixel-alpha aware hit testing), drag to reposition, scale via 8 Free Transform handles (hold `Shift` for uniform scale), rotate around the joint pivot with the lollipop handle (hold `Shift` for 15° snap), and right-click for layer ordering, `Flip H/V`, `IK M+R`, and reset controls.
+  - **Hierarchical `IK M+R` Bone Chains**: Toolbar toggle for **Children Follow Move** & **Children Follow Rotate** propagating parent transforms cleanly down `Torso → Head / Pelvis / Upper Arm → Forearm → Hand` and `Pelvis → Thigh → Shin → Foot`.
+  - **Photoshop (`.PSD`) Multi-Layer Importer**: Zero-dependency client-side 8-bit RGB PackBits parser, UTF-8 multilingual English/Finnish slot auto-matcher (screen-side `bodyMidX` geometry + `Kämmenselkä` → `L/R Hand (Back)`), multi-slot layer sharing, opaque-pixel overlap joint pinning, pelvis-less torso hip pins, union-rect eye/mouth alignment, and **1:1 PSD proportion calibration** (`partWidthScale`, `partHeightScale`, `handScale`).
   - **Paper Puppet Sheet Auto-Slicer**: Perimeter flood-fill background remover, connected-component cut-out detector, and sheet generator from the current puppet.
-  - **Interactive Rigging & Proportions Inspector**: Drag-and-drop Pin Editor (double-click pin to reset), layer order `↑/↓`, `"Copy From Part…"`, per-part Width / Height / Rotate / Flip H / Flip V, Character & Limb proportion sliders, Undo/Redo (`Ctrl/⌘Z`, `Ctrl/⌘⇧Z`), and IndexedDB autosave.
+  - **Interactive Rigging & Proportions Inspector**: Drag-and-drop Pin Editor (double-click pin to reset), layer order `↑/↓`, `"Copy From Part…"`, per-part Width / Height (`25%–350%`) / Rotate / Flip H / Flip V, Character & Limb proportion sliders, Undo/Redo (`Ctrl/⌘Z`, `Ctrl/⌘⇧Z`), and IndexedDB autosave.
   - **100% `.puppet.json` Interoperability**: Exported character packages from macOS Native load seamlessly on Windows/PC and vice versa.
-- **MediaPipe Holistic Tracking (100% Offline)**:
-  - **Hands** (`gesture_recognizer.task`): 2 × 21 landmarks, skeleton-anchored L/R matching, local-axis palm flip & back-of-hand detection, outward 2-bone Arm IK.
+- **MediaPipe Holistic Tracking (100% Offline, GPU with automatic CPU fallback)**:
+  - **Hands** (`gesture_recognizer.task`): 2 × 21 landmarks, candidate hand gating, geometric screen-space L/R matching (arms never mirror-cross), local-axis `-Y` wrist rotation, palm flip & back-of-hand swap, and outward 2-bone Arm IK.
   - **Full-Body Pose** (`pose_landmarker_full.task`): 33 landmarks, torso lean, ground-anchored & lifted-leg / high-kick tracking (screen-X L/R matched).
   - **Face & Expressions** (`face_landmarker.task`): 478 landmarks + **52 ARKit blendshapes** driving jaw warp, brow lift, independent L/R winks, and speech visemes (`Neutral`, `Ah`, `Oh`, `Smile`, `Wide`).
   - **Input Sources**: Switch between **Live Camera**, **Video File** (`.mp4`/`.mov`/`.webm` with Play/Pause), and **Still Photo** (`.png`/`.jpg`) plus instant **Calibrate** & **`3s Pose`** countdown.
@@ -28,38 +30,41 @@ Designed as a full cross-platform counterpart to `macos-native/` so **Windows / 
 
 ---
 
-## Quick Start (Windows PC, Linux & macOS)
+## Quick Start (Download or Build on Windows PC, Linux & macOS)
 
+### 1. Prebuilt GitHub Releases
+Download the zip for your platform from **Releases**:
+- **Windows 64-bit PC**: `Puppet-Studio-v1.0.0-Windows-PC-x64.zip` → unzip and run `Puppet Studio.exe`
+- **macOS Apple Silicon (Electron)**: `Puppet-Studio-v1.0.0-macOS-Electron-arm64.zip` → unzip and open `Puppet Studio.app` (run `xattr -cr "Puppet Studio.app"` first if macOS Gatekeeper warns on first launch)
+
+> **Optional for NDI Video Output**: Install free **NDI Tools / NDI Runtime** on Windows or macOS (`Processing.NDI.Lib.x64.dll` / `/usr/local/lib/libndi.dylib`) and click **`NDI Out`** in Puppet Studio's header bar.
+
+### 2. Run from Source
 Requires **Node.js 18+** (tested on Node 20–24) and **npm**.
 
-### 1. Install & Run Immediately in Electron
 ```bash
 npm install
 npm run start:electron
 ```
 
-### 2. Package Standalone Executables
+### 3. Package Standalone Executables & Release Zips
 
-#### Windows (64-bit `.exe` folder)
 ```bash
+# Windows 64-bit (.exe folder in electron-release/)
 npm run package:win
-```
-Output: `electron-release/Puppet Studio-win32-x64/Puppet Studio.exe`
 
-#### macOS (Apple Silicon or Intel `.app`)
-```bash
+# macOS (Apple Silicon / Intel .app in electron-release/)
 npm run package:mac         # Apple Silicon (arm64)
 npm run package:mac:intel   # Intel (x64)
-```
-Output: `electron-release/Puppet Studio-darwin-arm64/Puppet Studio.app`
 
-#### Linux (64-bit)
-```bash
+# Linux 64-bit
 npm run package:linux
-```
-Output: `electron-release/Puppet Studio-linux-x64/Puppet Studio`
 
-### 3. Browser-Only Development Server (Preview without UDP)
+# Build macOS Native + macOS Electron + Windows PC release .zips (bundles win32-x64 koffi FFI binary) into release-zips/
+npm run package:releases
+```
+
+### 4. Browser-Only Development Server (Preview without UDP / NDI)
 ```bash
 npm run dev
 ```

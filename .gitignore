@@ -51,6 +51,7 @@ node_modules/
 dist/
 dist-electron/
 electron-release/
+release-zips/
 out/
 
 # Logs
