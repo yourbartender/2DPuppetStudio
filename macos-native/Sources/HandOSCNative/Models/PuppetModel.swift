@@ -351,6 +351,9 @@ public struct PuppetPersistedRigState: Codable {
     public var lastPSDFilePath: String?
     public var savedPSDSlotsByLayerKey: [String: [String]]?
     public var savedPSDEnabledByLayerKey: [String: Bool]?
+    /// Optional embedded Animation Timeline clips (backward-compatible with older .puppet.json files)
+    public var animations: [AnimationClip]?
+    public var activeAnimationId: String?
 }
 
 private struct PuppetUndoSnapshot {
@@ -477,6 +480,9 @@ public final class PuppetController: ObservableObject {
     @Published public var showGuideBanner: Bool = false
     @Published public var stageBackground: PuppetStageBackground = .darkStage { didSet { autoSaveIfNeeded() } }
 
+    /// Animation Timeline controller (clips, playback, recording, simplification, curve editing)
+    public let animationController = PuppetAnimationController()
+
     private static let activePresetDefaultsKey = "HandOSCNative.ActivePuppetPreset.v2"
 
     public init() {
@@ -490,6 +496,9 @@ public final class PuppetController: ObservableObject {
             }
             return .humanCharacter
         }()
+        animationController.onClipsDidChange = { [weak self] in
+            self?.autoSaveIfNeeded()
+        }
         loadPreset(initialPreset, recordUndo: false)
         if !FileManager.default.fileExists(atPath: Self.rigFileURL(for: activePreset).path) {
             saveNow()
@@ -645,7 +654,13 @@ public final class PuppetController: ObservableObject {
             armReachExaggeration: armReachExaggeration,
             lastPSDFilePath: lastPSDFilePath,
             savedPSDSlotsByLayerKey: savedPSDSlotsByLayerKey.isEmpty ? nil : savedPSDSlotsByLayerKey,
-            savedPSDEnabledByLayerKey: savedPSDEnabledByLayerKey.isEmpty ? nil : savedPSDEnabledByLayerKey
+            savedPSDEnabledByLayerKey: savedPSDEnabledByLayerKey.isEmpty ? nil : savedPSDEnabledByLayerKey,
+            animations: animationController.clips.contains(where: { $0.totalKeyframeCount > 0 }) || animationController.clips.count > 1
+                ? animationController.clips
+                : nil,
+            activeAnimationId: animationController.clips.contains(where: { $0.totalKeyframeCount > 0 }) || animationController.clips.count > 1
+                ? animationController.activeClipID
+                : nil
         )
     }
 
@@ -1040,6 +1055,8 @@ public final class PuppetController: ObservableObject {
         if let cn = state.characterName, !cn.isEmpty {
             characterName = cn
         }
+
+        animationController.syncFromPersisted(clips: state.animations, activeID: state.activeAnimationId)
 
         let loadedLabel = characterName.isEmpty ? "Character" : characterName
         lastSavedStatus = "Loaded (\(loadedLabel))"

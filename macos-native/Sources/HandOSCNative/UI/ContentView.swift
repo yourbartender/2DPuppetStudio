@@ -173,6 +173,8 @@ public struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .undoRequested)) { _ in
             if let tv = NSApp.keyWindow?.firstResponder as? NSTextView, tv.undoManager?.canUndo == true {
                 tv.undoManager?.undo()
+            } else if puppet.animationController.isTimelineDrawerOpen && puppet.animationController.canUndoTimeline && (puppet.animationController.sourceMode != .live || puppet.animationController.stageEditMode == .animate) {
+                puppet.animationController.undoTimeline()
             } else {
                 puppet.undo()
             }
@@ -180,6 +182,8 @@ public struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .redoRequested)) { _ in
             if let tv = NSApp.keyWindow?.firstResponder as? NSTextView, tv.undoManager?.canRedo == true {
                 tv.undoManager?.redo()
+            } else if puppet.animationController.isTimelineDrawerOpen && puppet.animationController.canRedoTimeline && (puppet.animationController.sourceMode != .live || puppet.animationController.stageEditMode == .animate) {
+                puppet.animationController.redoTimeline()
             } else {
                 puppet.redo()
             }
@@ -268,122 +272,18 @@ public struct ContentView: View {
     }
 
     private var fullStagePreviewView: some View {
-        ZStack(alignment: .bottomLeading) {
-            PuppetStageView(
-                puppet: puppet,
-                frame: tracker.latestFrame,
-                isCalibrated: tracker.calibrationBaseline.isCalibrated,
-                onCalibrate: { tracker.calibrateNeutralFace() },
-                fillsWindow: true,
-                showOverlayControls: !cleanStageFeed,
-                allowPartEditing: false,
-                onToggleFullStage: {
-                    cleanStageFeed = false
-                    viewMode = .puppetStudio
-                },
-                calibrationBaseline: tracker.calibrationBaseline,
-                calibrationCountdown: tracker.calibrationCountdown,
-                onCountdownCalibrate: { tracker.startCountdownCalibration(seconds: 3) },
-                ndiSender: ndiSender
-            )
-
-            // Bottom floating control & PiP camera bar
-            HStack(alignment: .bottom, spacing: 14) {
-                if showFullStageCamera && !cleanStageFeed {
-                    VStack(alignment: .leading, spacing: 6) {
-                        CameraPreviewView(
-                            session: tracker.captureSession,
-                            frame: tracker.latestFrame,
-                            mirror: tracker.settings.mirror,
-                            isRunning: tracker.isRunning,
-                            inputSource: tracker.inputSource,
-                            mediaImage: tracker.mediaPreviewImage,
-                            mediaFileName: tracker.mediaFileName,
-                            isMediaPlaying: tracker.isMediaPlaying,
-                            calibrationCountdown: tracker.calibrationCountdown,
-                            onSelectLiveCamera: { tracker.switchToLiveCamera() },
-                            onLoadVideo: { tracker.promptAndLoadVideoFile() },
-                            onLoadPhoto: { tracker.promptAndLoadStillImage() },
-                            onTogglePlayPause: { tracker.toggleMediaPlayback() }
-                        )
-                        .frame(width: 260)
-                        .shadow(color: .black.opacity(0.6), radius: 10, x: 0, y: 4)
-                    }
-                }
-
-                if !cleanStageFeed {
-                    HStack(spacing: 10) {
-                        Button {
-                            showFullStageCamera.toggle()
-                        } label: {
-                            Label(
-                                showFullStageCamera ? "Hide Camera" : "Show Camera",
-                                systemImage: showFullStageCamera ? "video.slash.fill" : "video.fill"
-                            )
-                            .font(.system(size: 11.5, weight: .semibold))
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.teal)
-                        .controlSize(.small)
-
-                        Picker("", selection: $puppet.stageBackground) {
-                            ForEach(PuppetStageBackground.allCases) { bg in
-                                Text(bg.label).tag(bg)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(width: 170)
-                        .controlSize(.small)
-
-                        Button {
-                            cleanStageFeed = true
-                        } label: {
-                            Label("Clean Feed (Hide UI)", systemImage: "eye.slash")
-                                .font(.system(size: 11.5, weight: .medium))
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .help("Hides all toolbars and camera preview for clean OBS / Syphon / NDI window capture")
-
-                        Button {
-                            viewMode = .puppetStudio
-                        } label: {
-                            Label("Back to Studio", systemImage: "slider.horizontal.3")
-                                .font(.system(size: 11.5, weight: .medium))
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color.black.opacity(0.72))
-                    .clipShape(Capsule())
-                    .overlay(
-                        Capsule().stroke(Color.white.opacity(0.14), lineWidth: 1)
-                    )
-                } else {
-                    // Subtle corner button to restore UI from Clean Feed mode
-                    Button {
-                        cleanStageFeed = false
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "eye")
-                            Text("Show Controls")
-                        }
-                        .font(.system(size: 10.5, weight: .medium))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(Color.black.opacity(0.38))
-                        .foregroundStyle(.white.opacity(0.75))
-                        .clipShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                Spacer()
+        FullStagePreviewHostView(
+            puppet: puppet,
+            anim: puppet.animationController,
+            tracker: tracker,
+            ndiSender: ndiSender,
+            showFullStageCamera: $showFullStageCamera,
+            cleanStageFeed: $cleanStageFeed,
+            onExitFullStage: {
+                cleanStageFeed = false
+                viewMode = .puppetStudio
             }
-            .padding(16)
-        }
+        )
     }
 
     private var headerBar: some View {
@@ -1015,6 +915,163 @@ private struct SliderControlRow: View {
             }
             Slider(value: $value, in: range, step: step)
                 .tint(.teal)
+        }
+    }
+}
+
+private struct FullStagePreviewHostView: View {
+    @ObservedObject var puppet: PuppetController
+    @ObservedObject var anim: PuppetAnimationController
+    @ObservedObject var tracker: HolisticTracker
+    var ndiSender: NDISenderService
+    @Binding var showFullStageCamera: Bool
+    @Binding var cleanStageFeed: Bool
+    var onExitFullStage: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ZStack(alignment: .bottomLeading) {
+                PuppetStageView(
+                    puppet: puppet,
+                    frame: tracker.latestFrame,
+                    isCalibrated: tracker.calibrationBaseline.isCalibrated,
+                    onCalibrate: { tracker.calibrateNeutralFace() },
+                    fillsWindow: true,
+                    showOverlayControls: !cleanStageFeed,
+                    allowPartEditing: anim.isTimelineDrawerOpen && !cleanStageFeed,
+                    onToggleFullStage: onExitFullStage,
+                    calibrationBaseline: tracker.calibrationBaseline,
+                    calibrationCountdown: tracker.calibrationCountdown,
+                    onCountdownCalibrate: { tracker.startCountdownCalibration(seconds: 3) },
+                    ndiSender: ndiSender
+                )
+
+                // Bottom floating control & PiP camera bar
+                HStack(alignment: .bottom, spacing: 14) {
+                    if showFullStageCamera && !cleanStageFeed {
+                        VStack(alignment: .leading, spacing: 6) {
+                            CameraPreviewView(
+                                session: tracker.captureSession,
+                                frame: tracker.latestFrame,
+                                mirror: tracker.settings.mirror,
+                                isRunning: tracker.isRunning,
+                                inputSource: tracker.inputSource,
+                                mediaImage: tracker.mediaPreviewImage,
+                                mediaFileName: tracker.mediaFileName,
+                                isMediaPlaying: tracker.isMediaPlaying,
+                                calibrationCountdown: tracker.calibrationCountdown,
+                                onSelectLiveCamera: { tracker.switchToLiveCamera() },
+                                onLoadVideo: { tracker.promptAndLoadVideoFile() },
+                                onLoadPhoto: { tracker.promptAndLoadStillImage() },
+                                onTogglePlayPause: { tracker.toggleMediaPlayback() }
+                            )
+                            .frame(width: 260)
+                            .shadow(color: .black.opacity(0.6), radius: 10, x: 0, y: 4)
+                        }
+                    }
+
+                    if !cleanStageFeed {
+                        HStack(spacing: 10) {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    anim.isTimelineDrawerOpen.toggle()
+                                }
+                            } label: {
+                                Label(
+                                    anim.isTimelineDrawerOpen ? "Hide Timeline" : "Timeline",
+                                    systemImage: "timeline.selection"
+                                )
+                                .font(.system(size: 11.5, weight: .bold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(anim.isRecording ? .red : (anim.isTimelineDrawerOpen ? .teal : .indigo))
+                            .controlSize(.small)
+
+                            Button {
+                                showFullStageCamera.toggle()
+                            } label: {
+                                Label(
+                                    showFullStageCamera ? "Hide Camera" : "Show Camera",
+                                    systemImage: showFullStageCamera ? "video.slash.fill" : "video.fill"
+                                )
+                                .font(.system(size: 11.5, weight: .semibold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.teal)
+                            .controlSize(.small)
+
+                            Picker("", selection: $puppet.stageBackground) {
+                                ForEach(PuppetStageBackground.allCases) { bg in
+                                    Text(bg.label).tag(bg)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 170)
+                            .controlSize(.small)
+
+                            Button {
+                                cleanStageFeed = true
+                            } label: {
+                                Label("Clean Feed (Hide UI)", systemImage: "eye.slash")
+                                    .font(.system(size: 11.5, weight: .medium))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .help("Hides all toolbars and camera preview for clean OBS / Syphon / NDI window capture")
+
+                            Button {
+                                onExitFullStage()
+                            } label: {
+                                Label("Back to Studio", systemImage: "slider.horizontal.3")
+                                    .font(.system(size: 11.5, weight: .medium))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color.black.opacity(0.72))
+                        .clipShape(Capsule())
+                        .overlay(
+                            Capsule().stroke(Color.white.opacity(0.14), lineWidth: 1)
+                        )
+                    } else {
+                        Button {
+                            cleanStageFeed = false
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "eye")
+                                Text("Show Controls")
+                            }
+                            .font(.system(size: 10.5, weight: .medium))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(Color.black.opacity(0.38))
+                            .foregroundStyle(.white.opacity(0.75))
+                            .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Spacer()
+                }
+                .padding(16)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if !cleanStageFeed && anim.isTimelineDrawerOpen {
+                AnimationTimelineView(
+                    puppet: puppet,
+                    anim: anim,
+                    tracker: tracker,
+                    onClose: {
+                        anim.isTimelineDrawerOpen = false
+                    }
+                )
+                .padding(.horizontal, 12)
+                .padding(.bottom, 10)
+                .background(Color(red: 0.06, green: 0.07, blue: 0.10))
+            }
         }
     }
 }

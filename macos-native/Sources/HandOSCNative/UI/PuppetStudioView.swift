@@ -84,6 +84,7 @@ public struct PuppetPartReplaceMenu: View {
 
 public struct PuppetStageView: View {
     @ObservedObject public var puppet: PuppetController
+    @ObservedObject public var anim: PuppetAnimationController
     public let frame: TrackedFrame
     public let onCalibrate: () -> Void
     public let isCalibrated: Bool
@@ -104,6 +105,55 @@ public struct PuppetStageView: View {
     @State private var activeTransformSession: FreeTransformDragSession? = nil
     @State private var transformDragCursorView: CGPoint = .zero
     @State private var transformDragStatusText: String = ""
+    @State private var lastTimelineTick: TimeInterval = 0
+    @State private var activeIKDragKind: StageIKHandleKind? = nil
+    @State private var ikDragHudText: String = ""
+    @State private var ikDragHudPos: CGPoint = .zero
+
+    private enum StageIKHandleKind: String, CaseIterable, Identifiable {
+        case leftHand, rightHand, leftFoot, rightFoot
+        var id: String { rawValue }
+        var label: String {
+            switch self {
+            case .leftHand: return "L Hand IK"
+            case .rightHand: return "R Hand IK"
+            case .leftFoot: return "L Foot IK"
+            case .rightFoot: return "R Foot IK"
+            }
+        }
+        var color: Color {
+            switch self {
+            case .leftHand: return Color(hexString: "#34d399")
+            case .rightHand: return Color(hexString: "#a78bfa")
+            case .leftFoot: return Color(hexString: "#fb923c")
+            case .rightFoot: return Color(hexString: "#f472b6")
+            }
+        }
+        var subTrackID: String {
+            switch self {
+            case .leftHand: return "leftArm.ik"
+            case .rightHand: return "rightArm.ik"
+            case .leftFoot: return "leftLeg.ik"
+            case .rightFoot: return "rightLeg.ik"
+            }
+        }
+    }
+
+    private struct StageIKMetrics {
+        let leftShoulder: CGPoint
+        let rightShoulder: CGPoint
+        let leftWrist: CGPoint
+        let rightWrist: CGPoint
+        let leftArmSpan: CGFloat
+        let rightArmSpan: CGFloat
+        let leftGroundedAnkle: CGPoint
+        let rightGroundedAnkle: CGPoint
+        let leftAnkle: CGPoint
+        let rightAnkle: CGPoint
+        let leftLegSpan: CGFloat
+        let rightLegSpan: CGFloat
+        let showLegs: Bool
+    }
 
     private enum FreeTransformHandleKind: CaseIterable {
         case topLeft, top, topRight, right, bottomRight, bottom, bottomLeft, left, rotate, moveBodyPart
@@ -125,6 +175,7 @@ public struct PuppetStageView: View {
         let startDragAngle: CGFloat
         let frozenFrame: TrackedFrame
         let frozenTime: TimeInterval
+        let isAnimateKeyMode: Bool
     }
 
     private struct PlacedStagePart {
@@ -142,6 +193,7 @@ public struct PuppetStageView: View {
         let parts: [PlacedStagePart]
         let stagePins: [(point: CGPoint, color: Color)]
         let trackedHandChains: [(wristStage: CGPoint, hand: TrackedHand, visualScale: CGFloat)]
+        var ikMetrics: StageIKMetrics? = nil
     }
 
     public init(
@@ -159,6 +211,7 @@ public struct PuppetStageView: View {
         ndiSender: NDISenderService? = nil
     ) {
         self.puppet = puppet
+        self.anim = puppet.animationController
         self.frame = frame
         self.isCalibrated = isCalibrated
         self.onCalibrate = onCalibrate
@@ -172,6 +225,14 @@ public struct PuppetStageView: View {
         self.ndiSender = ndiSender
     }
 
+    private var isTimelinePoseActive: Bool {
+        anim.sourceMode == .timeline || anim.sourceMode == .overdub
+    }
+
+    private var isAnimateKeyingActive: Bool {
+        allowPartEditing && anim.stageEditMode == .animate && isTimelinePoseActive && !anim.isRecording
+    }
+
     public var body: some View {
         VStack(spacing: fillsWindow ? 0 : 8) {
             if showOverlayControls {
@@ -180,16 +241,42 @@ public struct PuppetStageView: View {
 
             GeometryReader { geo in
                 TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: puppet.showPSDImporter || puppet.showSheetImporter || puppet.showNewPuppetModal)) { timeline in
-                    let resolved = activeFrameAndTime(now: timeline.date.timeIntervalSinceReferenceDate)
-                    let layout = computeStageLayout(in: geo.size, frame: resolved.frame, time: resolved.time)
+                    let nowRef = timeline.date.timeIntervalSinceReferenceDate
+                    let resolved = activeFrameAndTime(now: nowRef)
+                    let layout = computeActiveStageLayout(in: geo.size, frame: resolved.frame, time: resolved.time)
 
                     ZStack {
                         // Stationary Stage Background (fills window, never shifts during character drag)
                         puppet.stageBackground.color
 
-                        // Live Puppet Stage Canvas (rendered Back-to-Front strictly by puppet.layerStack)
+                        // Live / Timeline Puppet Stage Canvas (rendered Back-to-Front strictly by puppet.layerStack)
                         Canvas { context, size in
                             context.concatenate(viewZoomTransform(in: size))
+
+                            // Optional Onion Skinning (previous & next keyframes in Timeline mode)
+                            if anim.onionSkinEnabled && isTimelinePoseActive && !anim.isRecording {
+                                if let prevT = anim.activeClip.nearestKeyframeTime(from: anim.playheadTime, forward: false) {
+                                    let prevPose = anim.activeClip.evaluate(at: prevT)
+                                    let prevLayout = computePoseStageLayout(in: size, pose: prevPose, time: prevT)
+                                    context.drawLayer { layerCtx in
+                                        layerCtx.opacity = 0.22
+                                        for part in prevLayout.parts {
+                                            part.drawAction(&layerCtx)
+                                        }
+                                    }
+                                }
+                                if let nextT = anim.activeClip.nearestKeyframeTime(from: anim.playheadTime, forward: true) {
+                                    let nextPose = anim.activeClip.evaluate(at: nextT)
+                                    let nextLayout = computePoseStageLayout(in: size, pose: nextPose, time: nextT)
+                                    context.drawLayer { layerCtx in
+                                        layerCtx.opacity = 0.18
+                                        for part in nextLayout.parts {
+                                            part.drawAction(&layerCtx)
+                                        }
+                                    }
+                                }
+                            }
+
                             for part in layout.parts {
                                 part.drawAction(&context)
                             }
@@ -201,9 +288,11 @@ public struct PuppetStageView: View {
                             }
                         }
                         .onChange(of: timeline.date) {
+                            handleTimelineTick(nowMediaTime: CACurrentMediaTime())
+
                             guard let sender = ndiSender, sender.isEnabled else { return }
                             let ndiSize = CGSize(width: CGFloat(sender.outputWidth), height: CGFloat(sender.outputHeight))
-                            let ndiLayout = computeStageLayout(in: ndiSize, frame: resolved.frame, time: resolved.time)
+                            let ndiLayout = computeActiveStageLayout(in: ndiSize, frame: resolved.frame, time: resolved.time)
                             let zoomXf = viewZoomTransform(in: ndiSize)
                             sender.submitSwiftUIFrame {
                                 ZStack {
@@ -227,7 +316,7 @@ public struct PuppetStageView: View {
                             }
                         }
 
-                        // Background Pan & Tap-to-Select Hit Layer (sits below Free Transform handles)
+                        // Background Pan & Tap-to-Select Hit Layer (sits below Free Transform & IK handles)
                         Color.clear
                             .contentShape(Rectangle())
                             .gesture(
@@ -268,8 +357,22 @@ public struct PuppetStageView: View {
                         // Interactive Photoshop-Style On-Stage Free Transform Box & Handles
                         if allowPartEditing,
                            puppet.showStageTransformBox,
+                           !anim.isRecording,
                            let activePart = layout.parts.first(where: { $0.slot == puppet.selectedSlot }) {
                             freeTransformOverlay(for: activePart, in: geo.size, layout: layout, resolved: resolved)
+                        }
+
+                        // Interactive Main-Limb IK Target Handles in Animate Mode (L/R Hand IK + L/R Foot IK)
+                        if isAnimateKeyingActive, let ik = layout.ikMetrics {
+                            stageIKHandlesOverlay(metrics: ik, in: geo.size)
+                        }
+
+                        // Unmistakable Corner Mode Indicator (hidden only in Clean Feed)
+                        if showOverlayControls {
+                            stageCornerModeBadge
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                                .padding(10)
+                                .allowsHitTesting(false)
                         }
                     }
                     .coordinateSpace(name: "stageSpace")
@@ -281,11 +384,209 @@ public struct PuppetStageView: View {
             .clipShape(RoundedRectangle(cornerRadius: fillsWindow ? 0 : 12, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: fillsWindow ? 0 : 12, style: .continuous)
-                    .stroke(Color.white.opacity(fillsWindow ? 0 : 0.1), lineWidth: 1)
+                    .stroke(
+                        anim.isRecording
+                            ? Color.red.opacity(0.92)
+                            : (isAnimateKeyingActive ? Color.cyan.opacity(0.45) : Color.white.opacity(fillsWindow ? 0 : 0.1)),
+                        lineWidth: anim.isRecording ? 2.5 : (isAnimateKeyingActive ? 1.5 : 1)
+                    )
             )
-            .frame(minHeight: fillsWindow ? nil : 520, idealHeight: fillsWindow ? nil : 600, maxHeight: fillsWindow ? .infinity : 820)
+            .frame(minHeight: fillsWindow ? nil : 420, idealHeight: fillsWindow ? nil : 540, maxHeight: fillsWindow ? .infinity : 820)
         }
         .frame(maxWidth: .infinity, maxHeight: fillsWindow ? .infinity : nil)
+    }
+
+    private func handleTimelineTick(nowMediaTime now: Double) {
+        let dt = (lastTimelineTick > 0) ? min(0.1, max(0.0, now - lastTimelineTick)) : 0.0
+        lastTimelineTick = now
+
+        if anim.isRecording {
+            let extracted = PoseExtractor.extract(
+                from: frame,
+                calibration: calibrationBaseline,
+                rig: puppet
+            )
+            anim.appendRecordedSample(
+                mediaTime: now,
+                pose: extracted.pose,
+                trackedFace: extracted.trackedFace,
+                trackedLeftArm: extracted.trackedLeftArm,
+                trackedRightArm: extracted.trackedRightArm,
+                trackedLegs: extracted.trackedLegs
+            )
+        } else if anim.isPlaying && dt > 0 {
+            let clip = anim.activeClip
+            let startBound = clip.loopIn ?? 0.0
+            let endBound = max(startBound + 0.1, clip.loopOut ?? clip.duration)
+            var nextT = anim.playheadTime + dt * anim.playbackSpeed
+            if nextT >= endBound {
+                if clip.loop {
+                    nextT = startBound + (nextT - endBound).truncatingRemainder(dividingBy: max(0.05, endBound - startBound))
+                } else {
+                    nextT = endBound
+                    anim.isPlaying = false
+                }
+            }
+            anim.playheadTime = nextT
+        }
+    }
+
+    private var stageCornerModeBadge: some View {
+        let (title, color): (String, Color) = {
+            if anim.isRecording {
+                return (String(format: "REC  %.2fs", anim.playheadTime), .red)
+            }
+            if anim.recordCountdown > 0 {
+                return ("RECORDING IN \(anim.recordCountdown)…", .orange)
+            }
+            switch anim.sourceMode {
+            case .live:
+                return ("LIVE TRACKING", .green)
+            case .timeline:
+                let tag = anim.isPlaying ? "PLAYING" : (anim.stageEditMode == .animate ? "TIMELINE ANIMATE" : "TIMELINE RIG")
+                return (String(format: "%@ · %.2fs", tag, anim.playheadTime), .cyan)
+            case .overdub:
+                return (String(format: "OVERDUB · %.2fs", anim.playheadTime), .orange)
+            }
+        }()
+
+        return HStack(spacing: 6) {
+            Circle()
+                .fill(color)
+                .frame(width: 7, height: 7)
+            Text(title)
+                .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                .foregroundStyle(color)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4.5)
+        .background(Color.black.opacity(0.68))
+        .clipShape(Capsule())
+        .overlay(Capsule().stroke(color.opacity(0.65), lineWidth: 1))
+    }
+
+    @ViewBuilder
+    private func stageIKHandlesOverlay(metrics: StageIKMetrics, in size: CGSize) -> some View {
+        let zoomXf = viewZoomTransform(in: size)
+        let items: [(kind: StageIKHandleKind, stagePt: CGPoint)] = {
+            var arr: [(StageIKHandleKind, CGPoint)] = [
+                (.leftHand, metrics.leftWrist),
+                (.rightHand, metrics.rightWrist)
+            ]
+            if metrics.showLegs {
+                arr.append((.leftFoot, metrics.leftAnkle))
+                arr.append((.rightFoot, metrics.rightAnkle))
+            }
+            return arr
+        }()
+
+        ZStack {
+            ForEach(items, id: \.kind.id) { item in
+                let viewPt = item.stagePt.applying(zoomXf)
+                let isDragging = (activeIKDragKind == item.kind)
+                let isSelected = (anim.selectedSubTrackID == item.kind.subTrackID)
+                ZStack {
+                    Color.clear
+                        .frame(width: 28, height: 28)
+                        .contentShape(Circle())
+                    Circle()
+                        .fill(item.kind.color.opacity(isDragging ? 0.95 : (isSelected ? 0.42 : 0.22)))
+                        .frame(width: isDragging ? 18 : 15, height: isDragging ? 18 : 15)
+                        .overlay(
+                            Circle().stroke(isDragging ? Color.yellow : item.kind.color, lineWidth: isDragging ? 2.2 : 1.7)
+                        )
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: 4, height: 4)
+                }
+                .position(viewPt)
+                .gesture(
+                    DragGesture(minimumDistance: 1, coordinateSpace: .named("stageSpace"))
+                        .onChanged { val in
+                            handleIKHandleDragChanged(kind: item.kind, metrics: metrics, viewLocation: val.location, in: size)
+                        }
+                        .onEnded { _ in
+                            activeIKDragKind = nil
+                            ikDragHudText = ""
+                        }
+                )
+                .help("Drag \(item.kind.label) to pose whole limb via 2-bone IK & Auto-Key at playhead")
+            }
+
+            if !ikDragHudText.isEmpty && activeIKDragKind != nil {
+                Text(ikDragHudText)
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color.cyan.opacity(0.95))
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                    .position(
+                        x: min(size.width - 70, max(70, ikDragHudPos.x + 30)),
+                        y: min(size.height - 20, max(20, ikDragHudPos.y - 24))
+                    )
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+
+    private func handleIKHandleDragChanged(
+        kind: StageIKHandleKind,
+        metrics: StageIKMetrics,
+        viewLocation: CGPoint,
+        in size: CGSize
+    ) {
+        if activeIKDragKind != kind {
+            activeIKDragKind = kind
+            anim.selectedSubTrackID = kind.subTrackID
+            anim.pushUndoSnapshot(anim.activeClip)
+        }
+        let invZoom = viewZoomTransform(in: size).inverted()
+        let stagePt = viewLocation.applying(invZoom)
+        let t = anim.playheadTime
+        ikDragHudPos = viewLocation
+
+        switch kind {
+        case .leftHand:
+            let span = max(20.0, metrics.leftArmSpan)
+            let nx = Double((stagePt.x - metrics.leftShoulder.x) / span)
+            let ny = Double((stagePt.y - metrics.leftShoulder.y) / span)
+            anim.mutateActiveClip(recordUndo: false) { clip in
+                clip.setScalarKeyframe(channelID: AnimationTrackRegistry.Ch.armLIkX, time: t, value: nx)
+                clip.setScalarKeyframe(channelID: AnimationTrackRegistry.Ch.armLIkY, time: t, value: ny)
+            }
+            ikDragHudText = String(format: "L Hand IK (%.2f, %.2f)", nx, ny)
+
+        case .rightHand:
+            let span = max(20.0, metrics.rightArmSpan)
+            let nx = Double((stagePt.x - metrics.rightShoulder.x) / span)
+            let ny = Double((stagePt.y - metrics.rightShoulder.y) / span)
+            anim.mutateActiveClip(recordUndo: false) { clip in
+                clip.setScalarKeyframe(channelID: AnimationTrackRegistry.Ch.armRIkX, time: t, value: nx)
+                clip.setScalarKeyframe(channelID: AnimationTrackRegistry.Ch.armRIkY, time: t, value: ny)
+            }
+            ikDragHudText = String(format: "R Hand IK (%.2f, %.2f)", nx, ny)
+
+        case .leftFoot:
+            let span = max(20.0, metrics.leftLegSpan)
+            let nx = Double((stagePt.x - metrics.leftGroundedAnkle.x) / span)
+            let ny = Double(min(0.05, (stagePt.y - metrics.leftGroundedAnkle.y) / span))
+            anim.mutateActiveClip(recordUndo: false) { clip in
+                clip.setScalarKeyframe(channelID: AnimationTrackRegistry.Ch.legLIkX, time: t, value: nx)
+                clip.setScalarKeyframe(channelID: AnimationTrackRegistry.Ch.legLIkY, time: t, value: ny)
+            }
+            ikDragHudText = String(format: "L Foot IK (%.2f, %.2f)", nx, ny)
+
+        case .rightFoot:
+            let span = max(20.0, metrics.rightLegSpan)
+            let nx = Double((stagePt.x - metrics.rightGroundedAnkle.x) / span)
+            let ny = Double(min(0.05, (stagePt.y - metrics.rightGroundedAnkle.y) / span))
+            anim.mutateActiveClip(recordUndo: false) { clip in
+                clip.setScalarKeyframe(channelID: AnimationTrackRegistry.Ch.legRIkX, time: t, value: nx)
+                clip.setScalarKeyframe(channelID: AnimationTrackRegistry.Ch.legRIkY, time: t, value: ny)
+            }
+            ikDragHudText = String(format: "R Foot IK (%.2f, %.2f)", nx, ny)
+        }
     }
 
     private func activeFrameAndTime(now: TimeInterval) -> (frame: TrackedFrame, time: TimeInterval) {
@@ -633,16 +934,30 @@ public struct PuppetStageView: View {
         resolved: (frame: TrackedFrame, time: TimeInterval),
         value: DragGesture.Value
     ) {
+        let animateKeyMode = isAnimateKeyingActive && (handle == .moveBodyPart || handle == .rotate)
+
         if activeTransformSession == nil || activeTransformSession?.startDragView != value.startLocation {
-            puppet.recordUndoSnapshot()
+            let startRot: Double
+            let startOff: CGSize
+            if animateKeyMode {
+                anim.pushUndoSnapshot(anim.activeClip)
+                let curPose = anim.activeClip.evaluate(at: anim.playheadTime)
+                let ov = curPose.override(for: part.slot)
+                startRot = (part.slot == .tail) ? (curPose.tailSway * 180.0 / .pi) : ov.rotationDeg
+                startOff = CGSize(width: ov.offsetX, height: ov.offsetY)
+            } else {
+                puppet.recordUndoSnapshot()
+                startRot = puppet.partRotationDegrees(for: part.slot)
+                startOff = puppet.partOffset(for: part.slot)
+            }
             let startAng = atan2(value.startLocation.y - pivotView.y, value.startLocation.x - pivotView.x)
             activeTransformSession = FreeTransformDragSession(
                 slot: part.slot,
                 handle: handle,
                 startWidth: Double(puppet.partWidth(for: part.slot)),
                 startHeight: Double(puppet.partHeight(for: part.slot)),
-                startRotationDeg: puppet.partRotationDegrees(for: part.slot),
-                startOffset: puppet.partOffset(for: part.slot),
+                startRotationDeg: startRot,
+                startOffset: startOff,
                 startViewTransform: boxToView,
                 startInvViewTransform: boxToView.inverted(),
                 startBoxSize: part.boxSize,
@@ -651,7 +966,8 @@ public struct PuppetStageView: View {
                 startDragView: value.startLocation,
                 startDragAngle: startAng,
                 frozenFrame: resolved.frame,
-                frozenTime: resolved.time
+                frozenTime: resolved.time,
+                isAnimateKeyMode: animateKeyMode
             )
         }
 
@@ -669,8 +985,17 @@ public struct PuppetStageView: View {
             let unit = partOffsetUnit(in: size, scaleDelta: scaleDelta)
             let nx: CGFloat = session.startOffset.width + dsX / unit
             let ny: CGFloat = session.startOffset.height + dsY / unit
-            puppet.setPartOffset(CGSize(width: nx, height: ny), for: session.slot)
-            transformDragStatusText = String(format: "Δ %.0f, %.0f px", dsX, dsY)
+            if session.isAnimateKeyMode, let fk = AnimationTrackRegistry.fkChannels(for: session.slot) {
+                let t = anim.playheadTime
+                anim.mutateActiveClip(recordUndo: false) { clip in
+                    clip.setScalarKeyframe(channelID: fk.offX, time: t, value: Double(nx))
+                    clip.setScalarKeyframe(channelID: fk.offY, time: t, value: Double(ny))
+                }
+                transformDragStatusText = String(format: "KEY Δ %.0f, %.0f px", dsX, dsY)
+            } else {
+                puppet.setPartOffset(CGSize(width: nx, height: ny), for: session.slot)
+                transformDragStatusText = String(format: "Δ %.0f, %.0f px", dsX, dsY)
+            }
 
         case .rotate:
             let curAngle = atan2(value.location.y - session.startPivotView.y, value.location.x - session.startPivotView.x)
@@ -682,8 +1007,17 @@ public struct PuppetStageView: View {
             if shiftHeld {
                 newDeg = (newDeg / 15.0).rounded() * 15.0
             }
-            puppet.setPartRotationDegrees(newDeg, for: session.slot)
-            transformDragStatusText = String(format: "%+.1f°", newDeg)
+            if session.isAnimateKeyMode, let fk = AnimationTrackRegistry.fkChannels(for: session.slot) {
+                let t = anim.playheadTime
+                let val = (session.slot == .tail) ? (newDeg * .pi / 180.0) : newDeg
+                anim.mutateActiveClip(recordUndo: false) { clip in
+                    clip.setScalarKeyframe(channelID: fk.rot, time: t, value: val)
+                }
+                transformDragStatusText = String(format: "KEY %+.1f°", newDeg)
+            } else {
+                puppet.setPartRotationDegrees(newDeg, for: session.slot)
+                transformDragStatusText = String(format: "%+.1f°", newDeg)
+            }
 
         case .left, .right, .top, .bottom, .topLeft, .topRight, .bottomRight, .bottomLeft:
             let localPt = value.location.applying(session.startInvViewTransform)
@@ -825,6 +1159,12 @@ public struct PuppetStageView: View {
         puppet.selectedCategory = slot.category
         puppet.selectedSlot = slot
         puppet.showStageTransformBox = true
+        if let sub = AnimationTrackRegistry.subTrack(for: slot) {
+            anim.selectedSubTrackID = sub.id
+            if anim.isTimelineDrawerOpen {
+                anim.expandedGroups.insert(sub.group)
+            }
+        }
     }
 
     private var stageToolbar: some View {
@@ -903,6 +1243,35 @@ public struct PuppetStageView: View {
                 Spacer()
 
                 if allowPartEditing {
+                    // Rig Setup vs Animate mode switcher (clarifies whether dragging edits rest rig or inserts keyframes)
+                    HStack(spacing: 2) {
+                        ForEach(StageEditMode.allCases) { m in
+                            let active = (anim.stageEditMode == m)
+                            Button {
+                                anim.stageEditMode = m
+                                if m == .animate {
+                                    anim.isTimelineDrawerOpen = true
+                                    if anim.sourceMode == .live {
+                                        anim.sourceMode = .timeline
+                                    }
+                                }
+                            } label: {
+                                Text(m.label)
+                                    .font(.system(size: 10, weight: active ? .bold : .medium))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3.5)
+                                    .background(active ? (m == .animate ? Color.cyan : Color.white.opacity(0.22)) : Color.clear)
+                                    .foregroundStyle(active ? (m == .animate ? .black : .white) : .secondary)
+                                    .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(2)
+                    .background(Color.black.opacity(0.65))
+                    .clipShape(Capsule())
+                    .help("Rig Setup edits character base proportions; Animate poses limbs and inserts timeline keyframes")
+
                     // Hierarchical Follow IK Switches (Move & Rotate chain propagation)
                     Menu {
                         Toggle("Children Follow Move", isOn: $puppet.followChildrenOnMove)
@@ -1286,7 +1655,10 @@ public struct PuppetStageView: View {
         bodyTurn: CGFloat,
         torsoRoll: CGFloat,
         offsetUnit: CGFloat,
-        time: TimeInterval
+        time: TimeInterval,
+        extraOffset: CGSize = .zero,
+        extraSwayRad: CGFloat = 0.0,
+        allowIdleMotion: Bool = true
     ) -> (part: PlacedStagePart, attachPoint: CGPoint)? {
         guard puppet.partEnabled[.tail] == true, let tailImg = puppet.partImages[.tail] else { return nil }
         let tailBaseUV = puppet.pin(in: .tail, id: "tailBase")
@@ -1296,12 +1668,12 @@ public struct PuppetStageView: View {
 
         let off = puppet.partOffset(for: .tail)
         let tailAttach = CGPoint(
-            x: waistStage.x - bodyTurn * torsoW * 0.09 + off.width * offsetUnit,
-            y: waistStage.y + off.height * offsetUnit
+            x: waistStage.x - bodyTurn * torsoW * 0.09 + (off.width + extraOffset.width) * offsetUnit,
+            y: waistStage.y + (off.height + extraOffset.height) * offsetUnit
         )
-        let idleWag: CGFloat = CGFloat(sin(time * 2.6)) * 0.07 * CGFloat(puppet.idleMotionAmount)
+        let idleWag: CGFloat = allowIdleMotion ? CGFloat(sin(time * 2.6)) * 0.07 * CGFloat(puppet.idleMotionAmount) : 0.0
         let manualRotRad: CGFloat = CGFloat(puppet.partRotationDegrees(for: .tail) * .pi / 180.0)
-        let wagAngle: CGFloat = idleWag - bodyTurn * 0.18 + torsoRoll * 0.5 + manualRotRad
+        let wagAngle: CGFloat = idleWag - bodyTurn * 0.18 + torsoRoll * 0.5 + manualRotRad + extraSwayRad
         let flipX: CGFloat = puppet.isPartFlippedH(.tail) ? -1.0 : 1.0
         let flipY: CGFloat = puppet.isPartFlippedV(.tail) ? -1.0 : 1.0
 
@@ -1337,14 +1709,16 @@ public struct PuppetStageView: View {
         torsoPerspectiveScaleX: CGFloat,
         torsoRoll: CGFloat,
         parentChainRotRad: CGFloat = 0.0,
-        offsetUnit: CGFloat
+        offsetUnit: CGFloat,
+        extraOffset: CGSize = .zero,
+        extraRotDeg: Double = 0.0
     ) -> PlacedStagePart? {
         guard puppet.showFullBodyLegs,
               puppet.partEnabled[.pelvis] == true,
               let pelvisImg = puppet.partImages[.pelvis] else { return nil }
 
         let pelvisRoll: CGFloat = torsoRoll * 0.5
-        let manualRotRad: CGFloat = CGFloat(puppet.partRotationDegrees(for: .pelvis) * .pi / 180.0)
+        let manualRotRad: CGFloat = CGFloat((puppet.partRotationDegrees(for: .pelvis) + extraRotDeg) * .pi / 180.0)
         let flipX: CGFloat = puppet.isPartFlippedH(.pelvis) ? -1.0 : 1.0
         let flipY: CGFloat = puppet.isPartFlippedV(.pelvis) ? -1.0 : 1.0
 
@@ -1354,7 +1728,7 @@ public struct PuppetStageView: View {
         let waistJointUV = puppet.pin(in: .pelvis, id: "waistJoint")
 
         let off = puppet.partOffset(for: .pelvis)
-        let pivotPt = CGPoint(x: waistStage.x + off.width * offsetUnit, y: waistStage.y + off.height * offsetUnit)
+        let pivotPt = CGPoint(x: waistStage.x + (off.width + extraOffset.width) * offsetUnit, y: waistStage.y + (off.height + extraOffset.height) * offsetUnit)
         let xfData = makeAnchoredTransform(
             pivotStage: pivotPt,
             rotationRad: pelvisRoll + parentChainRotRad + manualRotRad,
@@ -1386,15 +1760,17 @@ public struct PuppetStageView: View {
         torsoW: CGFloat,
         torsoH: CGFloat,
         torsoRoll: CGFloat,
-        offsetUnit: CGFloat
+        offsetUnit: CGFloat,
+        extraOffset: CGSize = .zero,
+        extraRotDeg: Double = 0.0
     ) -> PlacedStagePart? {
         guard puppet.partEnabled[.torso] == true, let torsoImg = puppet.partImages[.torso] else { return nil }
-        let manualRotRad: CGFloat = CGFloat(puppet.partRotationDegrees(for: .torso) * .pi / 180.0)
+        let manualRotRad: CGFloat = CGFloat((puppet.partRotationDegrees(for: .torso) + extraRotDeg) * .pi / 180.0)
         let flipX: CGFloat = puppet.isPartFlippedH(.torso) ? -1.0 : 1.0
         let flipY: CGFloat = puppet.isPartFlippedV(.torso) ? -1.0 : 1.0
 
         let off = puppet.partOffset(for: .torso)
-        let pivotPt = CGPoint(x: baseNeckStage.x + off.width * offsetUnit, y: baseNeckStage.y + off.height * offsetUnit)
+        let pivotPt = CGPoint(x: baseNeckStage.x + (off.width + extraOffset.width) * offsetUnit, y: baseNeckStage.y + (off.height + extraOffset.height) * offsetUnit)
         let xfData = makeAnchoredTransform(
             pivotStage: pivotPt,
             rotationRad: torsoRoll + manualRotRad,
@@ -1453,7 +1829,9 @@ public struct PuppetStageView: View {
         refTorsoH: CGFloat,
         legThickMult: CGFloat,
         parentManualRotDeg: Double,
-        offsetUnit: CGFloat
+        offsetUnit: CGFloat,
+        extraOffset: CGSize = .zero,
+        extraRotDeg: Double = 0.0
     ) -> (part: PlacedStagePart, ankleDrawPt: CGPoint)? {
         let fallbackSlot: PuppetPartSlot = isRightSide ? .leftFoot : .rightFoot
         let hasDirect = (puppet.partEnabled[slot] != false && puppet.partImages[slot] != nil)
@@ -1478,7 +1856,7 @@ public struct PuppetStageView: View {
         let shinDy: CGFloat = max(1.0, anklePt.y - kneePt.y)
         let shinAngle: CGFloat = atan2(shinDx, shinDy)
         let ankleGroundTilt: CGFloat = shinAngle * 0.18
-        let partRotRad: CGFloat = CGFloat(xf.rotDeg * .pi / 180.0)
+        let partRotRad: CGFloat = CGFloat((xf.rotDeg + parentManualRotDeg + extraRotDeg) * .pi / 180.0)
         let totalRotRad: CGFloat = ankleGroundTilt + partRotRad
 
         let defaultSignX: CGFloat = needsMirror ? -1.0 : 1.0
@@ -1486,7 +1864,7 @@ public struct PuppetStageView: View {
         let finalFlipY: CGFloat = xf.flipV ? -1.0 : 1.0
 
         let off = puppet.partOffset(for: slot)
-        let pivotPt = CGPoint(x: anklePt.x + off.width * offsetUnit, y: anklePt.y + off.height * offsetUnit)
+        let pivotPt = CGPoint(x: anklePt.x + (off.width + extraOffset.width) * offsetUnit, y: anklePt.y + (off.height + extraOffset.height) * offsetUnit)
 
         let xfData = makeAnchoredTransform(
             pivotStage: pivotPt,
@@ -1522,7 +1900,10 @@ public struct PuppetStageView: View {
         headNod: CGFloat,
         rollAngle: CGFloat,
         offsetUnit: CGFloat,
-        time: TimeInterval
+        time: TimeInterval,
+        extraOffset: CGSize = .zero,
+        extraRotDeg: Double = 0.0,
+        allowAutoBlink: Bool = true
     ) -> PlacedStagePart? {
         guard puppet.partEnabled[.head] == true, let headImg = puppet.partImages[.head] else { return nil }
 
@@ -1538,7 +1919,7 @@ public struct PuppetStageView: View {
         let headAspect: CGFloat = headImg.size.width / max(1.0, headImg.size.height)
         let headPerspectiveScaleX: CGFloat = max(0.85, 1.0 - abs(headTurn) * 0.065)
         let headPartWidth: CGFloat = puppet.partWidth(for: .head)
-        let headPartRotRad: CGFloat = CGFloat(puppet.partRotationDegrees(for: .head) * .pi / 180.0)
+        let headPartRotRad: CGFloat = CGFloat((puppet.partRotationDegrees(for: .head) + extraRotDeg) * .pi / 180.0)
         let flipX: CGFloat = puppet.isPartFlippedH(.head) ? -1.0 : 1.0
         let flipY: CGFloat = puppet.isPartFlippedV(.head) ? -1.0 : 1.0
         let headW: CGFloat = headH * headAspect * headPerspectiveScaleX * headPartWidth
@@ -1546,8 +1927,8 @@ public struct PuppetStageView: View {
 
         let off = puppet.partOffset(for: .head)
         let pivotPt = CGPoint(
-            x: baseNeckStage.x + headTurnBaseShiftX + off.width * offsetUnit,
-            y: baseNeckStage.y + off.height * offsetUnit
+            x: baseNeckStage.x + headTurnBaseShiftX + (off.width + extraOffset.width) * offsetUnit,
+            y: baseNeckStage.y + (off.height + extraOffset.height) * offsetUnit
         )
 
         let xfData = makeAnchoredTransform(
@@ -1637,7 +2018,7 @@ public struct PuppetStageView: View {
 
             // Independent Left & Right Eyes (Wink & Blink + 2.5D Parallax)
             let autoBlinkPulse: Float = {
-                guard puppet.autoBlinkEnabled else { return 0 }
+                guard allowAutoBlink && puppet.autoBlinkEnabled else { return 0 }
                 let cycle = fmod(time, 3.8)
                 if cycle < 0.14 {
                     let phase = Float(cycle / 0.14) * .pi
@@ -1933,6 +2314,706 @@ public struct PuppetStageView: View {
         }
 
         return solveGroundedKnee(to: groundedAnkleStage)
+    }
+
+    private func computeActiveStageLayout(in size: CGSize, frame activeFrame: TrackedFrame, time: TimeInterval) -> StageLayoutResult {
+        if anim.sourceMode == .live {
+            return computeStageLayout(in: size, frame: activeFrame, time: time)
+        }
+        let timelinePose = anim.activeClip.evaluate(at: anim.playheadTime)
+        if anim.sourceMode == .overdub {
+            let livePose = PoseExtractor.extract(from: activeFrame, calibration: calibrationBaseline, rig: puppet).pose
+            let blended = PuppetPose.blend(live: livePose, timeline: timelinePose, armedGroups: anim.activeClip.armedGroupSet)
+            return computePoseStageLayout(in: size, pose: blended, time: anim.playheadTime)
+        }
+        return computePoseStageLayout(in: size, pose: timelinePose, time: anim.playheadTime)
+    }
+
+    /// Renders a canonical, rig-relative `PuppetPose` (from Animation Timeline evaluation or Overdub blend)
+    /// using the exact same 2-bone IK solvers, additive sub-part FK chain, and 24-strip face warp as Live mode.
+    private func computePoseStageLayout(in size: CGSize, pose: PuppetPose, time: TimeInterval) -> StageLayoutResult {
+        var fm = FaceMetrics()
+        fm.present = pose.headPresent
+        fm.headX = Float(pose.headX)
+        fm.headY = Float(pose.headY)
+        fm.headScale = Float(pose.rootScale)
+        fm.roll = Float(pose.headRoll)
+        fm.yaw = Float(pose.headYaw)
+        fm.pitch = Float(pose.headPitch)
+        fm.mouthOpen = Float(pose.mouthOpen)
+        fm.mouthSmile = Float(pose.mouthSmile)
+        fm.mouthPucker = Float(pose.mouthPucker)
+        fm.browRaise = Float(pose.browRaise)
+        fm.browFurrow = Float(pose.browFurrow)
+        fm.eyeBlinkL = Float(pose.blinkL)
+        fm.eyeBlinkR = Float(pose.blinkR)
+        fm.viseme = pose.viseme
+
+        let charScale: CGFloat = CGFloat(puppet.characterScale)
+        let moveX: CGFloat = CGFloat(pose.rootX) * CGFloat(puppet.headMoveAmount) * (size.width * 0.16)
+        let moveY: CGFloat = CGFloat(pose.rootY) * CGFloat(puppet.headMoveAmount) * (size.height * 0.14)
+        let rawScaleDelta: CGFloat = puppet.showFullBodyLegs
+            ? 1.0
+            : (1.0 + (CGFloat(pose.rootScale) - 1.0) * CGFloat(puppet.headScaleAmount))
+        let clampedScale: CGFloat = max(0.60, min(1.55, rawScaleDelta))
+        let offsetUnit: CGFloat = partOffsetUnit(in: size, scaleDelta: clampedScale)
+
+        let rollAngle: CGFloat = CGFloat(pose.headRoll) * CGFloat(puppet.headTiltAmount)
+        let headTurn: CGFloat = CGFloat(pose.headYaw) * CGFloat(puppet.headTurnParallax)
+        let headNod: CGFloat = CGFloat(pose.headPitch) * CGFloat(puppet.headTurnParallax)
+        let bodyTurn: CGFloat = CGFloat(pose.bodyTurn) * CGFloat(puppet.headTurnParallax) * CGFloat(puppet.bodyTurnAmount)
+        let torsoRoll: CGFloat = CGFloat(pose.torsoRoll)
+
+        let baseCenterY: CGFloat = puppet.showFullBodyLegs ? 0.36 : 0.62
+        let liveMoveX: CGFloat = livePuppetDrag.width / max(0.25, zoomScale)
+        let liveMoveY: CGFloat = livePuppetDrag.height / max(0.25, zoomScale)
+        let torsoHeightFactor: CGFloat = 0.90
+        let legLenMult: CGFloat = CGFloat(puppet.legLengthScale)
+        let legThickMult: CGFloat = CGFloat(puppet.legThicknessScale)
+        let armLenMult: CGFloat = CGFloat(puppet.armLengthScale)
+        let armThickMult: CGFloat = CGFloat(puppet.armThicknessScale)
+
+        let neckMountUV = puppet.pin(in: .torso, id: "neckMount")
+        let lShoulderUV = puppet.pin(in: .torso, id: "leftShoulder")
+        let rShoulderUV = puppet.pin(in: .torso, id: "rightShoulder")
+        let waistUV = puppet.pin(in: .torso, id: "waistPivot")
+
+        let neutralRefHeadH: CGFloat = size.height * charScale * 0.92
+        let neutralRefTorsoH: CGFloat = neutralRefHeadH * torsoHeightFactor
+        let neutralTorsoH: CGFloat = neutralRefTorsoH * puppet.partHeight(for: .torso)
+        let neutralNeckToHipY: CGFloat = {
+            if puppet.partEnabled[.pelvis] == true {
+                let waistDy = (waistUV.y - neckMountUV.y) * neutralTorsoH
+                let pelvisH0 = neutralRefTorsoH * 0.44 * puppet.partHeight(for: .pelvis)
+                let wJointUV = puppet.pin(in: .pelvis, id: "waistJoint")
+                let lhUV = puppet.pin(in: .pelvis, id: "leftHip")
+                let rhUV = puppet.pin(in: .pelvis, id: "rightHip")
+                return waistDy + (((lhUV.y + rhUV.y) * 0.5) - wJointUV.y) * pelvisH0
+            } else {
+                let lhY = puppet.pinsBySlot[.torso]?.first(where: { $0.id == "leftHip" })?.point.y ?? 0.88
+                let rhY = puppet.pinsBySlot[.torso]?.first(where: { $0.id == "rightHip" })?.point.y ?? 0.88
+                return (((lhY + rhY) * 0.5) - neckMountUV.y) * neutralTorsoH
+            }
+        }()
+        let avgThighHScale = (puppet.partHeight(for: .leftThigh) + puppet.partHeight(for: .rightThigh)) * 0.5
+        let avgShinHScale = (puppet.partHeight(for: .leftShin) + puppet.partHeight(for: .rightShin)) * 0.5
+        let neutralLegDrop: CGFloat = neutralRefTorsoH * 0.50 * legLenMult * (avgThighHScale * 0.975 + avgShinHScale * 0.965)
+        let neutralNeckToAnkle: CGFloat = max(20.0, neutralNeckToHipY + neutralLegDrop)
+        let groundAnkleY: CGFloat = size.height * baseCenterY + puppet.stagePuppetOffset.height + liveMoveY + neutralNeckToAnkle
+
+        let resolvedNeckStageY: CGFloat = {
+            if puppet.showFullBodyLegs {
+                let standingNeckY = groundAnkleY - neutralNeckToAnkle * clampedScale
+                let crouchDropY = max(0.0, min(neutralLegDrop * clampedScale * 0.44, moveY))
+                return standingNeckY + crouchDropY
+            } else {
+                return size.height * baseCenterY + puppet.stagePuppetOffset.height + liveMoveY + moveY
+            }
+        }()
+
+        let baseStageOriginX: CGFloat = size.width * 0.50 + puppet.stagePuppetOffset.width + liveMoveX
+        let baseNeckStage = CGPoint(x: baseStageOriginX + moveX, y: resolvedNeckStageY)
+
+        let refHeadH: CGFloat = neutralRefHeadH * clampedScale
+        let headH: CGFloat = refHeadH * puppet.partHeight(for: .head)
+        let torsoImg = puppet.partImages[.torso]
+        let torsoAspect: CGFloat = (torsoImg?.size.width ?? 512.0) / max(1.0, torsoImg?.size.height ?? 440.0)
+        let refTorsoH: CGFloat = refHeadH * torsoHeightFactor
+        let torsoH: CGFloat = refTorsoH * puppet.partHeight(for: .torso)
+        let torsoPerspectiveScaleX: CGFloat = max(0.84, 1.0 - abs(bodyTurn) * 0.06)
+        let torsoW: CGFloat = torsoH * torsoAspect * torsoPerspectiveScaleX * puppet.partWidth(for: .torso)
+
+        let followMove: Bool = puppet.followChildrenOnMove
+        let followRotate: Bool = puppet.followChildrenOnRotate
+        func rotateStageVec(_ v: CGPoint, by angle: CGFloat) -> CGPoint {
+            let c: CGFloat = cos(angle)
+            let s: CGFloat = sin(angle)
+            return CGPoint(x: v.x * c - v.y * s, y: v.x * s + v.y * c)
+        }
+
+        let torsoOv = pose.override(for: .torso)
+        let torsoRawOff = puppet.partOffset(for: .torso)
+        let torsoTotalOff = CGSize(width: torsoRawOff.width + CGFloat(torsoOv.offsetX), height: torsoRawOff.height + CGFloat(torsoOv.offsetY))
+        let torsoChainMove = followMove
+            ? CGSize(width: torsoTotalOff.width * offsetUnit, height: torsoTotalOff.height * offsetUnit)
+            : .zero
+        let torsoManualRotRad: CGFloat = CGFloat((puppet.partRotationDegrees(for: .torso) + torsoOv.rotationDeg) * .pi / 180.0)
+        let torsoChainRotRad: CGFloat = followRotate ? torsoManualRotRad : 0.0
+        let chainNeckStage = CGPoint(x: baseNeckStage.x + torsoChainMove.width, y: baseNeckStage.y + torsoChainMove.height)
+        let chainTorsoRoll: CGFloat = torsoRoll + torsoChainRotRad
+
+        func torsoUVToStage(_ uv: CGPoint, depthFactor: CGFloat = 0.0) -> CGPoint {
+            let turnOffsetX: CGFloat = bodyTurn * torsoW * 0.055 * depthFactor
+            let localX: CGFloat = (uv.x - neckMountUV.x) * torsoW + turnOffsetX
+            let localY: CGFloat = (uv.y - neckMountUV.y) * torsoH
+            let cosA: CGFloat = cos(chainTorsoRoll)
+            let sinA: CGFloat = sin(chainTorsoRoll)
+            return CGPoint(
+                x: chainNeckStage.x + localX * cosA - localY * sinA,
+                y: chainNeckStage.y + localX * sinA + localY * cosA
+            )
+        }
+
+        let leftShoulderStage = torsoUVToStage(lShoulderUV, depthFactor: 0.8)
+        let rightShoulderStage = torsoUVToStage(rShoulderUV, depthFactor: 0.8)
+        let waistStage = torsoUVToStage(waistUV, depthFactor: -0.3)
+
+        var partsBySlot: [PuppetPartSlot: PlacedStagePart] = [:]
+        var stagePins: [(point: CGPoint, color: Color)] = []
+
+        if let torsoPart = buildTorsoPart(
+            baseNeckStage: baseNeckStage,
+            neckMountUV: neckMountUV,
+            torsoW: torsoW,
+            torsoH: torsoH,
+            torsoRoll: torsoRoll,
+            offsetUnit: offsetUnit,
+            extraOffset: CGSize(width: torsoOv.offsetX, height: torsoOv.offsetY),
+            extraRotDeg: torsoOv.rotationDeg
+        ) {
+            partsBySlot[.torso] = torsoPart
+            stagePins.append((chainNeckStage, .yellow))
+            stagePins.append((leftShoulderStage, .orange))
+            stagePins.append((rightShoulderStage, .orange))
+            stagePins.append((waistStage, .orange))
+        }
+
+        let headOv = pose.override(for: .head)
+        if let headPart = buildHeadPart(
+            baseNeckStage: chainNeckStage,
+            headH: headH,
+            fm: fm,
+            headTurn: headTurn,
+            headNod: headNod,
+            rollAngle: rollAngle + torsoChainRotRad,
+            offsetUnit: offsetUnit,
+            time: time,
+            extraOffset: CGSize(width: headOv.offsetX, height: headOv.offsetY),
+            extraRotDeg: headOv.rotationDeg,
+            allowAutoBlink: pose.applyAutoBlink
+        ) {
+            partsBySlot[.head] = headPart
+        }
+
+        let tailOv = pose.override(for: .tail)
+        if let tailRes = buildTailPart(
+            waistStage: waistStage,
+            refTorsoH: refTorsoH,
+            torsoW: torsoW,
+            bodyTurn: bodyTurn,
+            torsoRoll: chainTorsoRoll,
+            offsetUnit: offsetUnit,
+            time: time,
+            extraOffset: CGSize(width: tailOv.offsetX, height: tailOv.offsetY),
+            extraSwayRad: CGFloat(pose.tailSway),
+            allowIdleMotion: pose.applyIdleMotion
+        ) {
+            partsBySlot[.tail] = tailRes.part
+            stagePins.append((tailRes.attachPoint, .mint))
+        }
+
+        let pelvisOv = pose.override(for: .pelvis)
+        if let pelvisPart = buildPelvisPart(
+            waistStage: waistStage,
+            refTorsoH: refTorsoH,
+            torsoPerspectiveScaleX: torsoPerspectiveScaleX,
+            torsoRoll: torsoRoll,
+            parentChainRotRad: torsoChainRotRad,
+            offsetUnit: offsetUnit,
+            extraOffset: CGSize(width: pelvisOv.offsetX, height: pelvisOv.offsetY),
+            extraRotDeg: pelvisOv.rotationDeg
+        ) {
+            partsBySlot[.pelvis] = pelvisPart
+        }
+
+        // Legs & Feet (2-Bone IK from LegPose + Additive FK Sub-Part Overrides)
+        var outLeftGroundedAnkle = CGPoint(x: baseStageOriginX - 40, y: groundAnkleY)
+        var outRightGroundedAnkle = CGPoint(x: baseStageOriginX + 40, y: groundAnkleY)
+        var outLeftAnkle = outLeftGroundedAnkle
+        var outRightAnkle = outRightGroundedAnkle
+        var outLeftLegSpan: CGFloat = refTorsoH
+        var outRightLegSpan: CGFloat = refTorsoH
+
+        if puppet.showFullBodyLegs {
+            let pelvisRoll: CGFloat = torsoRoll * 0.5
+            let pelvisRawOff = puppet.partOffset(for: .pelvis)
+            let pelvisTotalOff = CGSize(width: pelvisRawOff.width + CGFloat(pelvisOv.offsetX), height: pelvisRawOff.height + CGFloat(pelvisOv.offsetY))
+            let pelvisChainMove: CGSize = (puppet.partEnabled[.pelvis] == true && followMove)
+                ? CGSize(width: pelvisTotalOff.width * offsetUnit, height: pelvisTotalOff.height * offsetUnit)
+                : .zero
+            let pelvisManualRotRad: CGFloat = (puppet.partEnabled[.pelvis] == true)
+                ? CGFloat((puppet.partRotationDegrees(for: .pelvis) + pelvisOv.rotationDeg) * .pi / 180.0)
+                : 0.0
+            let pelvisChainRotRad: CGFloat = followRotate ? pelvisManualRotRad : 0.0
+            let parentLegRotRad: CGFloat = torsoChainRotRad + pelvisChainRotRad
+
+            let refPelvisH: CGFloat = refTorsoH * 0.44 * puppet.partHeight(for: .pelvis)
+            let pelvisImg = puppet.partImages[.pelvis]
+            let pelvisAspect: CGFloat = (pelvisImg?.size.width ?? 360.0) / max(1.0, pelvisImg?.size.height ?? 180.0)
+            let pelvisW: CGFloat = refPelvisH * pelvisAspect * torsoPerspectiveScaleX * puppet.partWidth(for: .pelvis)
+            let waistJointUV = puppet.pin(in: .pelvis, id: "waistJoint")
+            let lHipUV = puppet.pin(in: .pelvis, id: "leftHip")
+            let rHipUV = puppet.pin(in: .pelvis, id: "rightHip")
+
+            func pelvisUVToStage(_ uv: CGPoint) -> CGPoint {
+                if puppet.partEnabled[.pelvis] != true {
+                    let hipPinId = (uv.x < 0.5) ? "leftHip" : "rightHip"
+                    if let torsoHipPin = puppet.pinsBySlot[.torso]?.first(where: { $0.id == hipPinId }) {
+                        return torsoUVToStage(torsoHipPin.point, depthFactor: 0.4)
+                    }
+                    return torsoUVToStage(CGPoint(x: uv.x < 0.5 ? 0.34 : 0.66, y: 0.88), depthFactor: 0.4)
+                }
+                let lx: CGFloat = (uv.x - waistJointUV.x) * pelvisW
+                let ly: CGFloat = (uv.y - waistJointUV.y) * refPelvisH
+                let effRoll: CGFloat = pelvisRoll + parentLegRotRad
+                let c: CGFloat = cos(effRoll)
+                let s: CGFloat = sin(effRoll)
+                return CGPoint(
+                    x: waistStage.x + pelvisChainMove.width + lx * c - ly * s,
+                    y: waistStage.y + pelvisChainMove.height + lx * s + ly * c
+                )
+            }
+
+            let leftHipStage = pelvisUVToStage(lHipUV)
+            let rightHipStage = pelvisUVToStage(rHipUV)
+            let baseThighLen: CGFloat = refTorsoH * 0.50
+            let baseShinLen: CGFloat = refTorsoH * 0.50
+
+            let legSides: [(isRight: Bool, hipStage: CGPoint, legPose: LegPose, thighSlot: PuppetPartSlot, shinSlot: PuppetPartSlot, footSlot: PuppetPartSlot)] = [
+                (true, rightHipStage, pose.rightLeg, .rightThigh, .rightShin, .rightFoot),
+                (false, leftHipStage, pose.leftLeg, .leftThigh, .leftShin, .leftFoot)
+            ]
+
+            for side in legSides {
+                let hasShin = (puppet.partEnabled[side.shinSlot] != false && (puppet.partImages[side.shinSlot] != nil || puppet.partImages[.leftShin] != nil))
+                let thighLen = baseThighLen * legLenMult * puppet.partHeight(for: side.thighSlot)
+                let shinLen = baseShinLen * legLenMult * puppet.partHeight(for: side.shinSlot)
+                let legSpan = max(20.0, thighLen + shinLen)
+                let sideSign: CGFloat = side.isRight ? 1.0 : -1.0
+
+                let restHipOffsetX: CGFloat = {
+                    if puppet.partEnabled[.pelvis] == true {
+                        let hipUV = side.isRight ? rHipUV : lHipUV
+                        return (waistUV.x - neckMountUV.x) * torsoW + (hipUV.x - waistJointUV.x) * pelvisW
+                    } else {
+                        let hipPinId = side.isRight ? "rightHip" : "leftHip"
+                        let hx = puppet.pinsBySlot[.torso]?.first(where: { $0.id == hipPinId })?.point.x ?? (side.isRight ? 0.66 : 0.34)
+                        return (hx - neckMountUV.x) * torsoW
+                    }
+                }()
+                let groundedAnkleStage = CGPoint(
+                    x: baseStageOriginX + torsoChainMove.width + pelvisChainMove.width + moveX * 0.85 + restHipOffsetX + sideSign * thighLen * 0.08,
+                    y: groundAnkleY + torsoChainMove.height + pelvisChainMove.height
+                )
+
+                // Apply normalized LegPose IK delta relative to grounded ankle
+                let targetAnkle = CGPoint(
+                    x: groundedAnkleStage.x + CGFloat(side.legPose.ikX) * legSpan,
+                    y: min(groundedAnkleStage.y + 4.0, groundedAnkleStage.y + CGFloat(side.legPose.ikY) * legSpan)
+                )
+
+                // Solve 2-Bone Knee Bend IK respecting kneePole
+                let dx = targetAnkle.x - side.hipStage.x
+                let dy = targetAnkle.y - side.hipStage.y
+                let rawDist = max(1.0, hypot(dx, dy))
+                let maxReach = (thighLen + shinLen) * 0.992
+                let minReach = abs(thighLen - shinLen) + 4.0
+                let d = max(minReach, min(maxReach, rawDist))
+                let clampedAnkle = (rawDist > maxReach)
+                    ? CGPoint(x: side.hipStage.x + (dx / rawDist) * maxReach, y: side.hipStage.y + (dy / rawDist) * maxReach)
+                    : targetAnkle
+                let baseAng = atan2(clampedAnkle.y - side.hipStage.y, clampedAnkle.x - side.hipStage.x)
+                let cosA = max(-1.0, min(1.0, (thighLen * thighLen + d * d - shinLen * shinLen) / max(0.0001, 2.0 * thighLen * d)))
+                let bend = CGFloat(acos(Double(cosA)))
+                let pPlus = CGPoint(x: side.hipStage.x + cos(baseAng + bend) * thighLen, y: side.hipStage.y + sin(baseAng + bend) * thighLen)
+                let pMinus = CGPoint(x: side.hipStage.x + cos(baseAng - bend) * thighLen, y: side.hipStage.y + sin(baseAng - bend) * thighLen)
+                let mid = CGPoint(x: (side.hipStage.x + clampedAnkle.x) * 0.5, y: (side.hipStage.y + clampedAnkle.y) * 0.5)
+                let poleSign: CGFloat = side.legPose.kneePole >= 0 ? sideSign : -sideSign
+                let dotPlus = (pPlus.x - mid.x) * poleSign + (pPlus.y - mid.y) * 0.15
+                let dotMinus = (pMinus.x - mid.x) * poleSign + (pMinus.y - mid.y) * 0.15
+                let rawKnee = (dotPlus >= dotMinus) ? pPlus : pMinus
+                let aDx = clampedAnkle.x - rawKnee.x
+                let aDy = clampedAnkle.y - rawKnee.y
+                let aDist = max(1.0, hypot(aDx, aDy))
+                let rawAnkle = CGPoint(x: rawKnee.x + (aDx / aDist) * shinLen, y: rawKnee.y + (aDy / aDist) * shinLen)
+
+                // Additive FK sub-part overrides
+                let thighOv = pose.override(for: side.thighSlot)
+                let shinOv = pose.override(for: side.shinSlot)
+                let footOv = pose.override(for: side.footSlot)
+
+                let rawThighVec = CGPoint(x: rawKnee.x - side.hipStage.x, y: rawKnee.y - side.hipStage.y)
+                let rawShinVec = CGPoint(x: rawAnkle.x - rawKnee.x, y: rawAnkle.y - rawKnee.y)
+
+                let thighRotRad = CGFloat((puppet.partRotationDegrees(for: side.thighSlot) + thighOv.rotationDeg) * .pi / 180.0)
+                let thighChainRot = followRotate ? thighRotRad : 0.0
+                let thighLocalRot = followRotate ? 0.0 : thighRotRad
+                let thighRawOff = puppet.partOffset(for: side.thighSlot)
+                let thighOffStage = CGSize(
+                    width: (thighRawOff.width + CGFloat(thighOv.offsetX)) * offsetUnit,
+                    height: (thighRawOff.height + CGFloat(thighOv.offsetY)) * offsetUnit
+                )
+
+                let thighVecRot = rotateStageVec(rawThighVec, by: parentLegRotRad + thighChainRot)
+                let thighStart = CGPoint(x: side.hipStage.x + thighOffStage.width, y: side.hipStage.y + thighOffStage.height)
+                let thighEnd = CGPoint(x: thighStart.x + thighVecRot.x, y: thighStart.y + thighVecRot.y)
+                let kneeForChild = followMove ? thighEnd : CGPoint(x: side.hipStage.x + thighVecRot.x, y: side.hipStage.y + thighVecRot.y)
+
+                let shinRotRad = CGFloat((puppet.partRotationDegrees(for: side.shinSlot) + shinOv.rotationDeg) * .pi / 180.0)
+                let shinChainRot = followRotate ? shinRotRad : 0.0
+                let shinLocalRot = followRotate ? 0.0 : shinRotRad
+                let shinRawOff = puppet.partOffset(for: side.shinSlot)
+                let shinOffStage = CGSize(
+                    width: (shinRawOff.width + CGFloat(shinOv.offsetX)) * offsetUnit,
+                    height: (shinRawOff.height + CGFloat(shinOv.offsetY)) * offsetUnit
+                )
+
+                let shinVecRot = rotateStageVec(rawShinVec, by: parentLegRotRad + thighChainRot + shinChainRot)
+                let shinStart = CGPoint(x: kneeForChild.x + shinOffStage.width, y: kneeForChild.y + shinOffStage.height)
+                let shinEnd = CGPoint(x: shinStart.x + shinVecRot.x, y: shinStart.y + shinVecRot.y)
+                let ankleForChild = followMove ? shinEnd : CGPoint(x: kneeForChild.x + shinVecRot.x, y: kneeForChild.y + shinVecRot.y)
+
+                if let thighPart = buildLimbSegmentPart(
+                    slot: side.thighSlot, startPinId: "hipJoint", endPinId: "kneeJoint",
+                    from: thighStart, to: thighEnd, naturalLength: baseThighLen,
+                    thicknessScale: legThickMult, localRotationRad: thighLocalRot
+                ) {
+                    partsBySlot[side.thighSlot] = thighPart
+                }
+                if hasShin {
+                    stagePins.append((shinStart, .cyan))
+                    stagePins.append((shinEnd, .cyan))
+                    if let shinPart = buildLimbSegmentPart(
+                        slot: side.shinSlot, startPinId: "kneeJoint", endPinId: "ankleJoint",
+                        from: shinStart, to: shinEnd, naturalLength: baseShinLen,
+                        thicknessScale: legThickMult, localRotationRad: shinLocalRot
+                    ) {
+                        partsBySlot[side.shinSlot] = shinPart
+                    }
+                }
+
+                let ankleForFoot = hasShin ? ankleForChild : kneeForChild
+                let kneeForFoot = hasShin ? shinStart : thighStart
+                let footParentRotDeg = followRotate
+                    ? Double((parentLegRotRad + thighChainRot + (hasShin ? shinChainRot : 0.0)) * 180.0 / .pi)
+                    : 0.0
+                if let footRes = buildFootPart(
+                    slot: side.footSlot,
+                    anklePt: ankleForFoot,
+                    kneePt: kneeForFoot,
+                    isRightSide: side.isRight,
+                    refTorsoH: refTorsoH,
+                    legThickMult: legThickMult,
+                    parentManualRotDeg: footParentRotDeg,
+                    offsetUnit: offsetUnit,
+                    extraOffset: CGSize(width: footOv.offsetX, height: footOv.offsetY),
+                    extraRotDeg: side.legPose.footTiltDeg + footOv.rotationDeg
+                ) {
+                    partsBySlot[side.footSlot] = footRes.part
+                    stagePins.append((footRes.ankleDrawPt, .mint))
+                }
+
+                if side.isRight {
+                    outRightGroundedAnkle = groundedAnkleStage
+                    outRightAnkle = ankleForFoot
+                    outRightLegSpan = legSpan
+                } else {
+                    outLeftGroundedAnkle = groundedAnkleStage
+                    outLeftAnkle = ankleForFoot
+                    outLeftLegSpan = legSpan
+                }
+            }
+        }
+
+        // Arms & Hands (Main IK from ArmPose + Additive FK Sub-Part Overrides)
+        let baseUpperArmLen: CGFloat = refTorsoH * 0.52
+        let baseForearmLen: CGFloat = refTorsoH * 0.50
+        let reachExag: CGFloat = CGFloat(puppet.armReachExaggeration)
+
+        var outLeftWrist = leftShoulderStage
+        var outRightWrist = rightShoulderStage
+        var outLeftArmSpan: CGFloat = baseUpperArmLen + baseForearmLen
+        var outRightArmSpan: CGFloat = baseUpperArmLen + baseForearmLen
+
+        let armSides: [(isLeft: Bool, shoulderStage: CGPoint, armPose: ArmPose, upperSlot: PuppetPartSlot, foreSlot: PuppetPartSlot, handSlot: PuppetPartSlot, handBackSlot: PuppetPartSlot)] = [
+            (true, leftShoulderStage, pose.leftArm, .leftUpperArm, .leftForearm, .leftHand, .leftHandBack),
+            (false, rightShoulderStage, pose.rightArm, .rightUpperArm, .rightForearm, .rightHand, .rightHandBack)
+        ]
+
+        for side in armSides {
+            let hasForearm = (puppet.partEnabled[side.foreSlot] != false && (puppet.partImages[side.foreSlot] != nil || puppet.partImages[.leftForearm] != nil))
+            let upperArmLen = baseUpperArmLen * armLenMult * puppet.partHeight(for: side.upperSlot)
+            let forearmLen = baseForearmLen * armLenMult * puppet.partHeight(for: side.foreSlot)
+            let baseOnePieceLen = refTorsoH * 0.94
+            let onePieceLen = baseOnePieceLen * armLenMult * puppet.partHeight(for: side.upperSlot)
+            let restArmSpan = max(20.0, hasForearm ? (upperArmLen + forearmLen) : onePieceLen)
+            let outSign: CGFloat = side.isLeft ? -1.0 : 1.0
+
+            let idleSway: CGFloat = pose.applyIdleMotion
+                ? CGFloat(sin(time * 2.1 + (side.isLeft ? 0.0 : 1.2))) * 0.04 * CGFloat(puppet.idleMotionAmount)
+                : 0.0
+
+            let desiredWrist = CGPoint(
+                x: side.shoulderStage.x + (CGFloat(side.armPose.ikX) + outSign * idleSway) * restArmSpan,
+                y: side.shoulderStage.y + CGFloat(side.armPose.ikY) * restArmSpan
+            )
+
+            // Soft-IK stretch & clavicle lead
+            let rawDx = desiredWrist.x - side.shoulderStage.x
+            let rawDy = desiredWrist.y - side.shoulderStage.y
+            let distFromBase = max(1.0, hypot(rawDx, rawDy))
+            let clavicleShift: CGFloat = {
+                guard side.armPose.isActive, distFromBase > restArmSpan * 0.60 else { return 0.0 }
+                let maxShift = restArmSpan * (0.04 + reachExag * 0.11)
+                let t = CGFloat(tanh(Double((distFromBase - restArmSpan * 0.60) / max(1.0, restArmSpan * 0.65))))
+                return maxShift * t
+            }()
+            let effShoulder = CGPoint(
+                x: side.shoulderStage.x + (rawDx / distFromBase) * clavicleShift,
+                y: side.shoulderStage.y + (rawDy / distFromBase) * clavicleShift
+            )
+
+            let effDx = desiredWrist.x - effShoulder.x
+            let effDy = desiredWrist.y - effShoulder.y
+            let distFromShoulder = max(1.0, hypot(effDx, effDy))
+            let constraintLimit: CGFloat = 0.985 - CGFloat(puppet.humanAnatomyConstraints) * 0.045
+            let softStart: CGFloat = restArmSpan * 0.80
+            let maxSpan: CGFloat = restArmSpan * (1.0 + reachExag * 0.65)
+            let softTargetDist: CGFloat = {
+                if distFromShoulder <= softStart || maxSpan <= restArmSpan {
+                    return min(distFromShoulder, restArmSpan * constraintLimit)
+                }
+                let room = max(1.0, maxSpan - softStart)
+                return softStart + room * CGFloat(tanh(Double((distFromShoulder - softStart) / room)))
+            }()
+            let stretchFactor = max(1.0, softTargetDist / max(1.0, restArmSpan * constraintLimit))
+
+            let rawElbow: CGPoint
+            let rawWrist: CGPoint
+            if hasForearm {
+                let effUpper = upperArmLen * stretchFactor
+                let effFore = forearmLen * stretchFactor
+                // Use synthetic pole hint if user flipped elbowPole < 0
+                let flippedPolePt: CGPoint? = (side.armPose.elbowPole < 0)
+                    ? CGPoint(x: effShoulder.x - outSign * 60.0, y: effShoulder.y - 60.0)
+                    : nil
+                rawElbow = solveTwoBoneIKElbow(
+                    shoulder: effShoulder,
+                    targetWrist: desiredWrist,
+                    len1: effUpper,
+                    len2: effFore,
+                    isLeftArm: side.isLeft,
+                    poseShoulder: flippedPolePt != nil ? effShoulder : nil,
+                    poseElbow: flippedPolePt
+                )
+                let fDx = desiredWrist.x - rawElbow.x
+                let fDy = desiredWrist.y - rawElbow.y
+                let fDist = max(1.0, hypot(fDx, fDy))
+                rawWrist = CGPoint(x: rawElbow.x + (fDx / fDist) * effFore, y: rawElbow.y + (fDy / fDist) * effFore)
+            } else {
+                let effOneLen = onePieceLen * stretchFactor
+                let clampedLen = max(onePieceLen * 0.78, min(effOneLen, distFromShoulder))
+                rawElbow = effShoulder
+                rawWrist = CGPoint(x: effShoulder.x + (effDx / distFromShoulder) * clampedLen, y: effShoulder.y + (effDy / distFromShoulder) * clampedLen)
+            }
+
+            let handDepthScale = CGFloat(side.armPose.depthScale)
+            let palmSign = CGFloat(side.armPose.palmFlip)
+            let rawHandAngle: CGFloat = side.armPose.isActive
+                ? CGFloat(side.armPose.wristAngle)
+                : (atan2(rawWrist.y - (hasForearm ? rawElbow.y : effShoulder.y), rawWrist.x - (hasForearm ? rawElbow.x : effShoulder.x)) + .pi * 0.5)
+
+            // Additive sub-part FK overrides (Upper Arm -> Forearm -> Hand)
+            let upperOv = pose.override(for: side.upperSlot)
+            let foreOv = pose.override(for: side.foreSlot)
+            let handOv = pose.override(for: side.handSlot)
+
+            let upperRotRad = CGFloat((puppet.partRotationDegrees(for: side.upperSlot) + upperOv.rotationDeg) * .pi / 180.0)
+            let foreRotRad = CGFloat((puppet.partRotationDegrees(for: side.foreSlot) + foreOv.rotationDeg) * .pi / 180.0)
+            let upperChainRotRad = followRotate ? upperRotRad : 0.0
+            let upperLocalRotRad = followRotate ? 0.0 : upperRotRad
+            let foreChainRotRad = followRotate ? foreRotRad : 0.0
+            let foreLocalRotRad = followRotate ? 0.0 : foreRotRad
+
+            let upperRawOff = puppet.partOffset(for: side.upperSlot)
+            let upperOffStage = CGSize(
+                width: (upperRawOff.width + CGFloat(upperOv.offsetX)) * offsetUnit,
+                height: (upperRawOff.height + CGFloat(upperOv.offsetY)) * offsetUnit
+            )
+            let foreRawOff = puppet.partOffset(for: side.foreSlot)
+            let foreOffStage = CGSize(
+                width: (foreRawOff.width + CGFloat(foreOv.offsetX)) * offsetUnit,
+                height: (foreRawOff.height + CGFloat(foreOv.offsetY)) * offsetUnit
+            )
+
+            let upperStart: CGPoint
+            let upperEnd: CGPoint
+            let foreStart: CGPoint
+            let foreEnd: CGPoint
+            let wristStage: CGPoint
+
+            if hasForearm {
+                let rawUpperVec = CGPoint(x: rawElbow.x - effShoulder.x, y: rawElbow.y - effShoulder.y)
+                let upperVecRot = rotateStageVec(rawUpperVec, by: torsoChainRotRad + upperChainRotRad)
+                upperStart = CGPoint(x: effShoulder.x + upperOffStage.width, y: effShoulder.y + upperOffStage.height)
+                upperEnd = CGPoint(x: upperStart.x + upperVecRot.x, y: upperStart.y + upperVecRot.y)
+                let elbowChildAnchor = followMove ? upperEnd : CGPoint(x: effShoulder.x + upperVecRot.x, y: effShoulder.y + upperVecRot.y)
+                let rawForeVec = CGPoint(x: rawWrist.x - rawElbow.x, y: rawWrist.y - rawElbow.y)
+                let foreVecRot = rotateStageVec(rawForeVec, by: torsoChainRotRad + upperChainRotRad + foreChainRotRad)
+                foreStart = CGPoint(x: elbowChildAnchor.x + foreOffStage.width, y: elbowChildAnchor.y + foreOffStage.height)
+                foreEnd = CGPoint(x: foreStart.x + foreVecRot.x, y: foreStart.y + foreVecRot.y)
+                wristStage = followMove ? foreEnd : CGPoint(x: elbowChildAnchor.x + foreVecRot.x, y: elbowChildAnchor.y + foreVecRot.y)
+                stagePins.append((foreStart, .orange))
+            } else {
+                let rawArmVec = CGPoint(x: rawWrist.x - effShoulder.x, y: rawWrist.y - effShoulder.y)
+                let armVecRot = rotateStageVec(rawArmVec, by: torsoChainRotRad + upperChainRotRad)
+                upperStart = CGPoint(x: effShoulder.x + upperOffStage.width, y: effShoulder.y + upperOffStage.height)
+                upperEnd = CGPoint(x: upperStart.x + armVecRot.x, y: upperStart.y + armVecRot.y)
+                foreStart = effShoulder
+                foreEnd = upperEnd
+                wristStage = followMove ? upperEnd : CGPoint(x: effShoulder.x + armVecRot.x, y: effShoulder.y + armVecRot.y)
+            }
+            stagePins.append((wristStage, .orange))
+
+            if side.isLeft {
+                outLeftWrist = wristStage
+                outLeftArmSpan = restArmSpan
+            } else {
+                outRightWrist = wristStage
+                outRightArmSpan = restArmSpan
+            }
+
+            if hasForearm {
+                if let upperPart = buildLimbSegmentPart(
+                    slot: side.upperSlot, startPinId: "shoulderJoint", endPinId: "elbowJoint",
+                    from: upperStart, to: upperEnd, naturalLength: baseUpperArmLen,
+                    thicknessScale: armThickMult, localRotationRad: upperLocalRotRad
+                ) {
+                    partsBySlot[side.upperSlot] = upperPart
+                }
+                if let forePart = buildLimbSegmentPart(
+                    slot: side.foreSlot, startPinId: "elbowJoint", endPinId: "wristJoint",
+                    from: foreStart, to: foreEnd, naturalLength: baseForearmLen,
+                    thicknessScale: armThickMult, localRotationRad: foreLocalRotRad
+                ) {
+                    partsBySlot[side.foreSlot] = forePart
+                }
+            } else {
+                if let onePart = buildLimbSegmentPart(
+                    slot: side.upperSlot, startPinId: "shoulderJoint", endPinId: "elbowJoint",
+                    from: upperStart, to: upperEnd, naturalLength: baseOnePieceLen,
+                    thicknessScale: armThickMult * (1.0 + (handDepthScale - 1.0) * 0.35),
+                    flipAcrossBone: palmSign < 0.0, localRotationRad: upperLocalRotRad
+                ) {
+                    partsBySlot[side.upperSlot] = onePart
+                }
+            }
+
+            // Hand + Back-of-Hand
+            let hasPalmDirect = (puppet.partImages[side.handSlot] != nil)
+            let palmFallbackSlot: PuppetPartSlot = side.isLeft ? .rightHand : .leftHand
+            let hasPalmFallback = (puppet.partImages[palmFallbackSlot] != nil)
+            let backSlot = side.handBackSlot
+            let backFallbackSlot: PuppetPartSlot = side.isLeft ? .rightHandBack : .leftHandBack
+            let hasBackDirect = (puppet.partEnabled[backSlot] != false && puppet.partImages[backSlot] != nil)
+            let hasBackFallback = (puppet.partEnabled[backSlot] != false && puppet.partImages[backFallbackSlot] != nil)
+            let hasAnyBackGraphic = hasBackDirect || hasBackFallback
+            let isEditingBackSlot = allowPartEditing && (puppet.selectedSlot == backSlot)
+            let useBackGraphic = hasAnyBackGraphic && (isEditingBackSlot || (puppet.dynamicPalmFlip && palmSign < -0.06))
+            let hasAnyHand = (puppet.partEnabled[side.handSlot] != false) && (useBackGraphic || hasPalmDirect || hasPalmFallback)
+
+            if hasAnyHand {
+                let activeHandSlot: PuppetPartSlot = useBackGraphic
+                    ? (hasBackDirect ? backSlot : backFallbackSlot)
+                    : (hasPalmDirect ? side.handSlot : palmFallbackSlot)
+                let transformOwnerSlot: PuppetPartSlot = useBackGraphic ? backSlot : side.handSlot
+                let transformFallbackSlot: PuppetPartSlot = useBackGraphic ? backFallbackSlot : palmFallbackSlot
+                let needsHandMirror: Bool = useBackGraphic ? (!hasBackDirect && hasBackFallback) : (!hasPalmDirect && hasPalmFallback)
+
+                if let handImg = puppet.partImages[activeHandSlot] {
+                    let wristUV = puppet.pin(in: activeHandSlot, id: "wristPivot")
+                    let knuckleUV = puppet.pin(in: activeHandSlot, id: "middleKnuckle")
+                    let handAspect = handImg.size.width / max(1.0, handImg.size.height)
+                    let baseHandH = size.height * CGFloat(puppet.handScale) * clampedScale * handDepthScale
+                    let baseHandW = baseHandH * handAspect
+                    let pinDx = (knuckleUV.x - wristUV.x) * baseHandW
+                    let pinDy = (knuckleUV.y - wristUV.y) * baseHandH
+                    let intrinsicHandAngle: CGFloat = (hypot(pinDx, pinDy) > 1.0) ? atan2(pinDx, -pinDy) : 0.0
+
+                    let handXf = resolvedMirrorTransform(slot: transformOwnerSlot, fallbackSlot: transformFallbackSlot, needsMirror: needsHandMirror)
+                    let finalHandW = baseHandW * handXf.width
+                    let finalHandH = baseHandH * handXf.height
+                    let partRotRad = CGFloat((handXf.rotDeg + handOv.rotationDeg) * .pi / 180.0)
+                    let parentArmRot = followRotate ? (torsoChainRotRad + upperChainRotRad + (hasForearm ? foreChainRotRad : 0.0)) : 0.0
+                    let flipH: CGFloat = handXf.flipH ? -1.0 : 1.0
+                    let flipV: CGFloat = handXf.flipV ? -1.0 : 1.0
+                    let curlSquashY: CGFloat = 1.0 - CGFloat(side.armPose.fingerCurl) * 0.16
+
+                    let hOff = puppet.partOffset(for: transformOwnerSlot)
+                    let handPivotPt = CGPoint(
+                        x: wristStage.x + (hOff.width + CGFloat(handOv.offsetX)) * offsetUnit,
+                        y: wristStage.y + (hOff.height + CGFloat(handOv.offsetY)) * offsetUnit
+                    )
+                    let worldHandRot = rawHandAngle + parentArmRot + partRotRad
+                    let defaultHandSignX: CGFloat = needsHandMirror ? -1.0 : 1.0
+                    let resolvedPalmFlipX: CGFloat = {
+                        guard puppet.dynamicPalmFlip else { return 1.0 }
+                        let persp = max(0.72, min(1.0, abs(palmSign) * 1.25))
+                        return useBackGraphic ? persp : ((palmSign >= -0.06 ? 1.0 : -1.0) * persp)
+                    }()
+                    let finalFlipX = defaultHandSignX * resolvedPalmFlipX * flipH
+
+                    let xfData = makeHandAnchoredTransform(
+                        pivotStage: handPivotPt,
+                        worldRotationRad: worldHandRot,
+                        intrinsicRotationRad: intrinsicHandAngle,
+                        flipX: finalFlipX,
+                        flipY: flipV * curlSquashY,
+                        pivotUV: wristUV,
+                        width: finalHandW,
+                        height: finalHandH
+                    )
+                    let drawRect = CGRect(x: 0, y: 0, width: finalHandW, height: finalHandH)
+                    let interactiveSlot: PuppetPartSlot = isEditingBackSlot ? backSlot : side.handSlot
+                    partsBySlot[side.handSlot] = PlacedStagePart(
+                        slot: interactiveSlot,
+                        image: handImg,
+                        localBounds: drawRect,
+                        localToStage: xfData.localToStage,
+                        boxSize: xfData.boxSize,
+                        boxToStage: xfData.boxToStage,
+                        pivotInBox: xfData.pivotInBox
+                    ) { context in
+                        var handCtx = context
+                        handCtx.concatenate(xfData.localToStage)
+                        handCtx.draw(Image(nsImage: handImg), in: drawRect)
+                    }
+                }
+            }
+        }
+
+        var orderedParts: [PlacedStagePart] = []
+        for slot in puppet.layerStack.reversed() {
+            if let part = partsBySlot[slot] {
+                orderedParts.append(part)
+            }
+        }
+        let metrics = StageIKMetrics(
+            leftShoulder: leftShoulderStage,
+            rightShoulder: rightShoulderStage,
+            leftWrist: outLeftWrist,
+            rightWrist: outRightWrist,
+            leftArmSpan: outLeftArmSpan,
+            rightArmSpan: outRightArmSpan,
+            leftGroundedAnkle: outLeftGroundedAnkle,
+            rightGroundedAnkle: outRightGroundedAnkle,
+            leftAnkle: outLeftAnkle,
+            rightAnkle: outRightAnkle,
+            leftLegSpan: outLeftLegSpan,
+            rightLegSpan: outRightLegSpan,
+            showLegs: puppet.showFullBodyLegs
+        )
+        return StageLayoutResult(parts: orderedParts, stagePins: stagePins, trackedHandChains: [], ikMetrics: metrics)
     }
 
     private func computeStageLayout(in size: CGSize, frame activeFrame: TrackedFrame, time: TimeInterval) -> StageLayoutResult {
@@ -2851,6 +3932,7 @@ public struct PuppetStageView: View {
 
 public struct PuppetStudioView: View {
     @ObservedObject public var puppet: PuppetController
+    @ObservedObject public var anim: PuppetAnimationController
     @ObservedObject public var tracker: HolisticTracker
     public var ndiSender: NDISenderService? = nil
     public var onOpenFullStage: (() -> Void)? = nil
@@ -2858,13 +3940,14 @@ public struct PuppetStudioView: View {
 
     public init(puppet: PuppetController, tracker: HolisticTracker, ndiSender: NDISenderService? = nil, onOpenFullStage: (() -> Void)? = nil) {
         self.puppet = puppet
+        self.anim = puppet.animationController
         self.tracker = tracker
         self.ndiSender = ndiSender
         self.onOpenFullStage = onOpenFullStage
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 10) {
             studioTopActionRow
 
             if puppet.showGuideBanner {
@@ -2873,8 +3956,8 @@ public struct PuppetStudioView: View {
 
             HStack(alignment: .top, spacing: 16) {
                 // Main Hero: Live Puppet Stage + Camera Mini-Feed
-                VStack(alignment: .leading, spacing: 12) {
-                        PuppetStageView(
+                VStack(alignment: .leading, spacing: 10) {
+                    PuppetStageView(
                         puppet: puppet,
                         frame: tracker.latestFrame,
                         isCalibrated: tracker.calibrationBaseline.isCalibrated,
@@ -2886,28 +3969,30 @@ public struct PuppetStudioView: View {
                         ndiSender: ndiSender
                     )
 
-                    HStack(spacing: 12) {
-                        CameraPreviewView(
-                            session: tracker.captureSession,
-                            frame: tracker.latestFrame,
-                            mirror: tracker.settings.mirror,
-                            isRunning: tracker.isRunning,
-                            inputSource: tracker.inputSource,
-                            mediaImage: tracker.mediaPreviewImage,
-                            mediaFileName: tracker.mediaFileName,
-                            isMediaPlaying: tracker.isMediaPlaying,
-                            calibrationCountdown: tracker.calibrationCountdown,
-                            onSelectLiveCamera: { tracker.switchToLiveCamera() },
-                            onLoadVideo: { tracker.promptAndLoadVideoFile() },
-                            onLoadPhoto: { tracker.promptAndLoadStillImage() },
-                            onTogglePlayPause: { tracker.toggleMediaPlayback() }
-                        )
-                        .frame(width: 240)
+                    if !anim.isTimelineDrawerOpen {
+                        HStack(spacing: 12) {
+                            CameraPreviewView(
+                                session: tracker.captureSession,
+                                frame: tracker.latestFrame,
+                                mirror: tracker.settings.mirror,
+                                isRunning: tracker.isRunning,
+                                inputSource: tracker.inputSource,
+                                mediaImage: tracker.mediaPreviewImage,
+                                mediaFileName: tracker.mediaFileName,
+                                isMediaPlaying: tracker.isMediaPlaying,
+                                calibrationCountdown: tracker.calibrationCountdown,
+                                onSelectLiveCamera: { tracker.switchToLiveCamera() },
+                                onLoadVideo: { tracker.promptAndLoadVideoFile() },
+                                onLoadPhoto: { tracker.promptAndLoadStillImage() },
+                                onTogglePlayPause: { tracker.toggleMediaPlayback() }
+                            )
+                            .frame(width: 240)
 
-                        liveExpressionMonitorCard
+                            liveExpressionMonitorCard
+                        }
                     }
                 }
-                .frame(maxWidth: .infinity)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 // Right Sidebar: Clean 2-Tab Inspector (Rigging & Sprites / Proportions & Motion)
                 VStack(alignment: .leading, spacing: 10) {
@@ -2935,6 +4020,19 @@ public struct PuppetStudioView: View {
                 }
                 .frame(width: 380)
             }
+            .frame(maxHeight: .infinity)
+
+            // Collapsible Bottom Animation Timeline Drawer (2D Puppet Studio)
+            if anim.isTimelineDrawerOpen {
+                AnimationTimelineView(
+                    puppet: puppet,
+                    anim: anim,
+                    tracker: tracker,
+                    onClose: {
+                        anim.isTimelineDrawerOpen = false
+                    }
+                )
+            }
         }
     }
 
@@ -2954,6 +4052,24 @@ public struct PuppetStudioView: View {
             .controlSize(.small)
             .keyboardShortcut("n", modifiers: .command)
             .help("Create a new character from PSD, sprite sheet, or blank rig (⌘N)")
+
+            // Animation Timeline Toggle Button (⌘T)
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    anim.isTimelineDrawerOpen.toggle()
+                }
+            } label: {
+                Label(
+                    anim.isTimelineDrawerOpen ? "Hide Timeline" : "Timeline",
+                    systemImage: "timeline.selection"
+                )
+                .font(.system(size: 11.5, weight: .bold))
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(anim.isRecording ? .red : (anim.isTimelineDrawerOpen ? .teal : Color.indigo))
+            .controlSize(.small)
+            .keyboardShortcut("t", modifiers: .command)
+            .help("Open or hide the Animation Timeline Drawer (⌘T)")
 
             HStack(spacing: 6) {
                 Image(systemName: "theatermasks.fill")
