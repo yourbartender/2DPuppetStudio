@@ -116,7 +116,9 @@ public enum KeyframeSimplifier {
                 }
 
                 let effEps = spec.simplifyEpsilon * max(0.0, tolMult)
-                let pruneEps = max(spec.simplifyEpsilon * 0.85, effEps)
+                // Keep static-channel pruning strictly at the base resting deadzone so raising the
+                // simplification slider reduces keyframe density (down to start/end) without wiping moving limbs!
+                let pruneEps = spec.simplifyEpsilon * 0.85
 
                 // Prune if stationary at default across entire take
                 var maxDev = 0.0
@@ -164,7 +166,7 @@ public enum KeyframeSimplifier {
             }
 
             let effEps = spec.simplifyEpsilon * max(0.0, tolMult)
-            let pruneEps = max(spec.simplifyEpsilon * 0.85, effEps)
+            let pruneEps = spec.simplifyEpsilon * 0.85
             var maxDev = 0.0
             for v in values {
                 let d = spec.isAngle

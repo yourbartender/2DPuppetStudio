@@ -270,13 +270,9 @@ public struct AnimationCurveEditorView: View {
                             }
                         }
 
-                        // Playhead vertical cursor
-                        let phX = timeToX(anim.playheadTime)
-                        var phPath = Path()
-                        phPath.move(to: CGPoint(x: phX, y: 0))
-                        phPath.addLine(to: CGPoint(x: phX, y: size.height))
-                        ctx.stroke(phPath, with: .color(anim.isRecording ? .red : .cyan), lineWidth: 1.5)
+                        // Playhead vertical cursor (isolated into separate PlayheadLineOverlay below for 60fps playback)
                     }
+                    .id(anim.clipRevision)
                     .background(Color(red: 0.06, green: 0.07, blue: 0.10))
                     .gesture(
                         DragGesture(minimumDistance: 0)
@@ -295,6 +291,15 @@ public struct AnimationCurveEditorView: View {
                                 dragReadout = ""
                             }
                     )
+
+                    TimelinePlayheadLineView(
+                        clock: anim.playheadClock,
+                        isRecording: anim.isRecording,
+                        timeStart: timeStart,
+                        pixelsPerSecond: pixelsPerSecond,
+                        scrollOffsetX: scrollOffsetX
+                    )
+                    .allowsHitTesting(false)
                 }
             }
         }

@@ -85,6 +85,7 @@ public struct PuppetPartReplaceMenu: View {
 public struct PuppetStageView: View {
     @ObservedObject public var puppet: PuppetController
     @ObservedObject public var anim: PuppetAnimationController
+    @ObservedObject public var playheadClock: TimelinePlayheadClock
     public let frame: TrackedFrame
     public let onCalibrate: () -> Void
     public let isCalibrated: Bool
@@ -212,6 +213,7 @@ public struct PuppetStageView: View {
     ) {
         self.puppet = puppet
         self.anim = puppet.animationController
+        self.playheadClock = puppet.animationController.playheadClock
         self.frame = frame
         self.isCalibrated = isCalibrated
         self.onCalibrate = onCalibrate
@@ -240,7 +242,8 @@ public struct PuppetStageView: View {
             }
 
             GeometryReader { geo in
-                TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: puppet.showPSDImporter || puppet.showSheetImporter || puppet.showNewPuppetModal)) { timeline in
+                let pauseLiveTicker = puppet.showPSDImporter || puppet.showSheetImporter || puppet.showNewPuppetModal || (anim.sourceMode == .timeline && !anim.isRecording)
+                TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: pauseLiveTicker)) { timeline in
                     let nowRef = timeline.date.timeIntervalSinceReferenceDate
                     let resolved = activeFrameAndTime(now: nowRef)
                     let layout = computeActiveStageLayout(in: geo.size, frame: resolved.frame, time: resolved.time)
@@ -253,9 +256,9 @@ public struct PuppetStageView: View {
                         Canvas { context, size in
                             context.concatenate(viewZoomTransform(in: size))
 
-                            // Optional Onion Skinning (previous & next keyframes in Timeline mode)
-                            if anim.onionSkinEnabled && isTimelinePoseActive && !anim.isRecording {
-                                if let prevT = anim.activeClip.nearestKeyframeTime(from: anim.playheadTime, forward: false) {
+                            // Optional Onion Skinning (previous & next keyframes in Timeline mode — paused only so playback stays 60fps!)
+                            if anim.onionSkinEnabled && isTimelinePoseActive && !anim.isRecording && !anim.isPlaying {
+                                if let prevT = anim.activeClip.nearestKeyframeTime(from: playheadClock.time, forward: false) {
                                     let prevPose = anim.activeClip.evaluate(at: prevT)
                                     let prevLayout = computePoseStageLayout(in: size, pose: prevPose, time: prevT)
                                     context.drawLayer { layerCtx in
@@ -265,7 +268,7 @@ public struct PuppetStageView: View {
                                         }
                                     }
                                 }
-                                if let nextT = anim.activeClip.nearestKeyframeTime(from: anim.playheadTime, forward: true) {
+                                if let nextT = anim.activeClip.nearestKeyframeTime(from: playheadClock.time, forward: true) {
                                     let nextPose = anim.activeClip.evaluate(at: nextT)
                                     let nextLayout = computePoseStageLayout(in: size, pose: nextPose, time: nextT)
                                     context.drawLayer { layerCtx in
@@ -288,31 +291,14 @@ public struct PuppetStageView: View {
                             }
                         }
                         .onChange(of: timeline.date) {
-                            handleTimelineTick(nowMediaTime: CACurrentMediaTime())
-
-                            guard let sender = ndiSender, sender.isEnabled else { return }
-                            let ndiSize = CGSize(width: CGFloat(sender.outputWidth), height: CGFloat(sender.outputHeight))
-                            let ndiLayout = computeActiveStageLayout(in: ndiSize, frame: resolved.frame, time: resolved.time)
-                            let zoomXf = viewZoomTransform(in: ndiSize)
-                            sender.submitSwiftUIFrame {
-                                ZStack {
-                                    switch sender.backgroundMode {
-                                    case .transparentAlpha:
-                                        Color.clear
-                                    case .matchStage:
-                                        puppet.stageBackground.color
-                                    case .chromaGreen:
-                                        PuppetStageBackground.chromaGreen.color
-                                    case .solidWhite:
-                                        Color.white
-                                    }
-                                    Canvas { ndiCtx, _ in
-                                        ndiCtx.concatenate(zoomXf)
-                                        for part in ndiLayout.parts {
-                                            part.drawAction(&ndiCtx)
-                                        }
-                                    }
-                                }
+                            if anim.isRecording {
+                                handleRecordingSampleTick(nowMediaTime: CACurrentMediaTime())
+                            }
+                            submitNDIFrameIfNeeded(frame: resolved.frame, time: resolved.time)
+                        }
+                        .onChange(of: playheadClock.time) {
+                            if anim.sourceMode == .timeline {
+                                submitNDIFrameIfNeeded(frame: resolved.frame, time: playheadClock.time)
                             }
                         }
 
@@ -396,57 +382,67 @@ public struct PuppetStageView: View {
         .frame(maxWidth: .infinity, maxHeight: fillsWindow ? .infinity : nil)
     }
 
-    private func handleTimelineTick(nowMediaTime now: Double) {
-        let dt = (lastTimelineTick > 0) ? min(0.1, max(0.0, now - lastTimelineTick)) : 0.0
-        lastTimelineTick = now
+    private func handleRecordingSampleTick(nowMediaTime now: Double) {
+        guard anim.isRecording else { return }
+        let extracted = PoseExtractor.extract(
+            from: frame,
+            calibration: calibrationBaseline,
+            rig: puppet
+        )
+        anim.appendRecordedSample(
+            mediaTime: now,
+            pose: extracted.pose,
+            trackedFace: extracted.trackedFace,
+            trackedLeftArm: extracted.trackedLeftArm,
+            trackedRightArm: extracted.trackedRightArm,
+            trackedLegs: extracted.trackedLegs
+        )
+    }
 
-        if anim.isRecording {
-            let extracted = PoseExtractor.extract(
-                from: frame,
-                calibration: calibrationBaseline,
-                rig: puppet
-            )
-            anim.appendRecordedSample(
-                mediaTime: now,
-                pose: extracted.pose,
-                trackedFace: extracted.trackedFace,
-                trackedLeftArm: extracted.trackedLeftArm,
-                trackedRightArm: extracted.trackedRightArm,
-                trackedLegs: extracted.trackedLegs
-            )
-        } else if anim.isPlaying && dt > 0 {
-            let clip = anim.activeClip
-            let startBound = clip.loopIn ?? 0.0
-            let endBound = max(startBound + 0.1, clip.loopOut ?? clip.duration)
-            var nextT = anim.playheadTime + dt * anim.playbackSpeed
-            if nextT >= endBound {
-                if clip.loop {
-                    nextT = startBound + (nextT - endBound).truncatingRemainder(dividingBy: max(0.05, endBound - startBound))
-                } else {
-                    nextT = endBound
-                    anim.isPlaying = false
+    private func submitNDIFrameIfNeeded(frame activeFrame: TrackedFrame, time: TimeInterval) {
+        guard let sender = ndiSender, sender.isEnabled else { return }
+        let ndiSize = CGSize(width: CGFloat(sender.outputWidth), height: CGFloat(sender.outputHeight))
+        let ndiLayout = computeActiveStageLayout(in: ndiSize, frame: activeFrame, time: time)
+        let zoomXf = viewZoomTransform(in: ndiSize)
+        sender.submitSwiftUIFrame {
+            ZStack {
+                switch sender.backgroundMode {
+                case .transparentAlpha:
+                    Color.clear
+                case .matchStage:
+                    puppet.stageBackground.color
+                case .chromaGreen:
+                    PuppetStageBackground.chromaGreen.color
+                case .solidWhite:
+                    Color.white
+                }
+                Canvas { ndiCtx, _ in
+                    ndiCtx.concatenate(zoomXf)
+                    for part in ndiLayout.parts {
+                        part.drawAction(&ndiCtx)
+                    }
                 }
             }
-            anim.playheadTime = nextT
         }
     }
 
     private var stageCornerModeBadge: some View {
+        let curT = playheadClock.time
         let (title, color): (String, Color) = {
             if anim.isRecording {
-                return (String(format: "REC  %.2fs", anim.playheadTime), .red)
+                return (String(format: "REC  %05.2fs", curT), .red)
             }
             if anim.recordCountdown > 0 {
-                return ("RECORDING IN \(anim.recordCountdown)…", .orange)
+                return ("REC IN \(anim.recordCountdown)…", .orange)
             }
             switch anim.sourceMode {
             case .live:
                 return ("LIVE TRACKING", .green)
             case .timeline:
-                let tag = anim.isPlaying ? "PLAYING" : (anim.stageEditMode == .animate ? "TIMELINE ANIMATE" : "TIMELINE RIG")
-                return (String(format: "%@ · %.2fs", tag, anim.playheadTime), .cyan)
+                let tag = anim.isPlaying ? "PLAYING" : (anim.stageEditMode == .animate ? "ANIMATE" : "TIMELINE")
+                return (String(format: "%@ · %05.2fs", tag, curT), .cyan)
             case .overdub:
-                return (String(format: "OVERDUB · %.2fs", anim.playheadTime), .orange)
+                return (String(format: "OVERDUB · %05.2fs", curT), .orange)
             }
         }()
 
@@ -457,7 +453,9 @@ public struct PuppetStageView: View {
             Text(title)
                 .font(.system(size: 10, weight: .heavy, design: .monospaced))
                 .foregroundStyle(color)
+                .lineLimit(1)
         }
+        .frame(width: 146, alignment: .leading)
         .padding(.horizontal, 9)
         .padding(.vertical, 4.5)
         .background(Color.black.opacity(0.68))
@@ -1991,29 +1989,34 @@ public struct PuppetStageView: View {
             var headCtx = context
             headCtx.concatenate(xfData.localToStage)
 
-            let strips = 24
             let resolvedHead = headCtx.resolve(Image(nsImage: headImg))
-            for i in 0..<strips {
-                let v0: CGFloat = CGFloat(i) / CGFloat(strips)
-                let v1: CGFloat = CGFloat(i + 1) / CGFloat(strips)
-                let d0 = verticalDeformAt(v: v0)
-                let d1 = verticalDeformAt(v: v1)
+            if abs(jawOpenPx) < 0.25 && abs(browLiftPx) < 0.25 {
+                // Fast single-draw path when jaw/brow warp is inactive (dramatically speeds up 60fps playback!)
+                headCtx.draw(resolvedHead, in: headBox)
+            } else {
+                let strips = 24
+                for i in 0..<strips {
+                    let v0: CGFloat = CGFloat(i) / CGFloat(strips)
+                    let v1: CGFloat = CGFloat(i + 1) / CGFloat(strips)
+                    let d0 = verticalDeformAt(v: v0)
+                    let d1 = verticalDeformAt(v: v1)
 
-                let dstY0: CGFloat = v0 * headH + d0.dy
-                let dstY1: CGFloat = v1 * headH + d1.dy
-                let stripDstH: CGFloat = max(0.5, dstY1 - dstY0 + 0.6)
+                    let dstY0: CGFloat = v0 * headH + d0.dy
+                    let dstY1: CGFloat = v1 * headH + d1.dy
+                    let stripDstH: CGFloat = max(0.5, dstY1 - dstY0 + 0.6)
 
-                let avgWScale: CGFloat = (d0.wScale + d1.wScale) * 0.5
-                let scaledW: CGFloat = headW * avgWScale
-                let dstX: CGFloat = (headW - scaledW) * 0.5
+                    let avgWScale: CGFloat = (d0.wScale + d1.wScale) * 0.5
+                    let scaledW: CGFloat = headW * avgWScale
+                    let dstX: CGFloat = (headW - scaledW) * 0.5
 
-                var stripCtx = headCtx
-                stripCtx.clip(to: Path(CGRect(x: dstX, y: dstY0, width: scaledW, height: stripDstH)))
+                    var stripCtx = headCtx
+                    stripCtx.clip(to: Path(CGRect(x: dstX, y: dstY0, width: scaledW, height: stripDstH)))
 
-                let totalScaleY: CGFloat = (dstY1 - dstY0) / max(0.5, (v1 - v0) * headH)
-                let imgTopY: CGFloat = dstY0 - (v0 * headH) * totalScaleY
-                let fullDrawRect = CGRect(x: dstX, y: imgTopY, width: scaledW, height: headH * totalScaleY)
-                stripCtx.draw(resolvedHead, in: fullDrawRect)
+                    let totalScaleY: CGFloat = (dstY1 - dstY0) / max(0.5, (v1 - v0) * headH)
+                    let imgTopY: CGFloat = dstY0 - (v0 * headH) * totalScaleY
+                    let fullDrawRect = CGRect(x: dstX, y: imgTopY, width: scaledW, height: headH * totalScaleY)
+                    stripCtx.draw(resolvedHead, in: fullDrawRect)
+                }
             }
 
             // Independent Left & Right Eyes (Wink & Blink + 2.5D Parallax)
@@ -2320,13 +2323,14 @@ public struct PuppetStageView: View {
         if anim.sourceMode == .live {
             return computeStageLayout(in: size, frame: activeFrame, time: time)
         }
-        let timelinePose = anim.activeClip.evaluate(at: anim.playheadTime)
+        let curT = playheadClock.time
+        let timelinePose = anim.activeClip.evaluate(at: curT)
         if anim.sourceMode == .overdub {
             let livePose = PoseExtractor.extract(from: activeFrame, calibration: calibrationBaseline, rig: puppet).pose
             let blended = PuppetPose.blend(live: livePose, timeline: timelinePose, armedGroups: anim.activeClip.armedGroupSet)
-            return computePoseStageLayout(in: size, pose: blended, time: anim.playheadTime)
+            return computePoseStageLayout(in: size, pose: blended, time: curT)
         }
-        return computePoseStageLayout(in: size, pose: timelinePose, time: anim.playheadTime)
+        return computePoseStageLayout(in: size, pose: timelinePose, time: curT)
     }
 
     /// Renders a canonical, rig-relative `PuppetPose` (from Animation Timeline evaluation or Overdub blend)

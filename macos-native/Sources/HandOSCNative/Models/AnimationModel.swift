@@ -1,6 +1,7 @@
 import Foundation
 import CoreGraphics
 import AppKit
+import QuartzCore
 import UniformTypeIdentifiers
 
 // MARK: - Timeline Modes & Stage Editing State
@@ -1929,19 +1930,55 @@ public struct StandaloneAnimationPackage: Codable, Sendable {
     }
 }
 
+// MARK: - High-Frequency Playhead Clock (Isolates 60fps Playback from Heavy UI Tree)
+
+public final class TimelinePlayheadClock: ObservableObject {
+    @Published public var time: Double = 0.0
+    public init() {}
+}
+
 // MARK: - PuppetAnimationController (Observable Timeline State & Transport)
 
 public final class PuppetAnimationController: ObservableObject {
     @Published public var clips: [AnimationClip] = [AnimationClip(name: "Take 1")]
     @Published public var activeClipID: String
+    @Published public var clipRevision: Int = 0
     @Published public var sourceMode: TimelineSourceMode = .live
     @Published public var stageEditMode: StageEditMode = .rigSetup
     @Published public var isTimelineDrawerOpen: Bool = false
 
+    /// High-frequency playhead clock observed ONLY by stage canvas, timecode pill, and playhead needle overlay!
+    public let playheadClock = TimelinePlayheadClock()
+
+    public var playheadTime: Double {
+        get { playheadClock.time }
+        set {
+            let clamped = max(0.0, newValue)
+            if abs(playheadClock.time - clamped) > 1e-6 {
+                playheadClock.time = clamped
+            }
+        }
+    }
+
     // Transport & Recording
-    @Published public var playheadTime: Double = 0.0
-    @Published public var isPlaying: Bool = false
-    @Published public var isRecording: Bool = false
+    @Published public var isPlaying: Bool = false {
+        didSet {
+            if isPlaying != oldValue {
+                if isPlaying && !isRecording {
+                    startPlaybackTimer()
+                } else if !isPlaying {
+                    stopPlaybackTimer()
+                }
+            }
+        }
+    }
+    @Published public var isRecording: Bool = false {
+        didSet {
+            if isRecording {
+                stopPlaybackTimer()
+            }
+        }
+    }
     @Published public var recordCountdown: Int = 0
     @Published public var playbackSpeed: Double = 1.0
     @Published public var autoKeyEnabled: Bool = true
@@ -1964,6 +2001,10 @@ public final class PuppetAnimationController: ObservableObject {
     @Published public private(set) var canUndoTimeline: Bool = false
     @Published public private(set) var canRedoTimeline: Bool = false
 
+    // Dedicated smooth 60fps RunLoop playback timer (independent of SwiftUI TimelineView & camera FPS!)
+    private var playbackTimer: Timer? = nil
+    private var lastPlaybackTickMediaTime: Double = 0.0
+
     // In-memory raw recording buffer for live re-simplification right after a take
     private var lastRawTakeSamples: [RecordedPoseSample] = []
     private var lastRawTakeArmedGroups: Set<AnimationGroupID> = Set(AnimationGroupID.allCases)
@@ -1981,6 +2022,82 @@ public final class PuppetAnimationController: ObservableObject {
         let initial = AnimationClip(name: "Take 1")
         self.clips = [initial]
         self.activeClipID = initial.id
+    }
+
+    deinit {
+        playbackTimer?.invalidate()
+    }
+
+    private func startPlaybackTimer() {
+        stopPlaybackTimer()
+        lastPlaybackTickMediaTime = CACurrentMediaTime()
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            guard let self, self.isPlaying, !self.isRecording else { return }
+            let now = CACurrentMediaTime()
+            let dt = min(0.05, max(0.0, now - self.lastPlaybackTickMediaTime))
+            self.lastPlaybackTickMediaTime = now
+            guard dt > 0 else { return }
+
+            let clip = self.activeClip
+            let startBound = clip.loopIn ?? 0.0
+            let endBound = max(startBound + 0.1, clip.loopOut ?? clip.duration)
+            var nextT = self.playheadClock.time + dt * self.playbackSpeed
+            if nextT >= endBound {
+                if clip.loop {
+                    let span = max(0.05, endBound - startBound)
+                    nextT = startBound + (nextT - endBound).truncatingRemainder(dividingBy: span)
+                } else {
+                    nextT = endBound
+                    self.isPlaying = false
+                }
+            }
+            self.playheadClock.time = nextT
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        playbackTimer = timer
+    }
+
+    private func stopPlaybackTimer() {
+        playbackTimer?.invalidate()
+        playbackTimer = nil
+    }
+
+    // MARK: - Keyboard Navigation & Editing Helpers
+
+    public func stepFrame(delta: Int) {
+        isPlaying = false
+        if sourceMode == .live { sourceMode = .timeline }
+        let step = activeClip.frameStep
+        let curFrame = (playheadTime / step).rounded()
+        let nextT = max(0.0, min(activeClip.duration, (curFrame + Double(delta)) * step))
+        playheadTime = nextT
+    }
+
+    public func jumpToAdjacentKeyframe(forward: Bool) {
+        isPlaying = false
+        if sourceMode == .live { sourceMode = .timeline }
+        if let target = activeClip.nearestKeyframeTime(from: playheadTime, forward: forward) {
+            playheadTime = target
+        }
+    }
+
+    public func jumpToStart() {
+        isPlaying = false
+        if sourceMode == .live { sourceMode = .timeline }
+        playheadTime = activeClip.loopIn ?? 0.0
+    }
+
+    public func jumpToEnd() {
+        isPlaying = false
+        if sourceMode == .live { sourceMode = .timeline }
+        playheadTime = activeClip.loopOut ?? activeClip.duration
+    }
+
+    public func deleteSelectedKeyframes() {
+        guard !selectedKeyframeIDs.isEmpty else { return }
+        let ids = selectedKeyframeIDs
+        mutateActiveClip(recordUndo: true) { $0.deleteKeyframes(ids: ids) }
+        selectedKeyframeIDs.removeAll()
     }
 
     public var activeClipIndex: Int {
@@ -2004,6 +2121,7 @@ public final class PuppetAnimationController: ObservableObject {
                 clips = [newValue]
                 activeClipID = newValue.id
             }
+            clipRevision &+= 1
             onClipsDidChange?()
         }
     }

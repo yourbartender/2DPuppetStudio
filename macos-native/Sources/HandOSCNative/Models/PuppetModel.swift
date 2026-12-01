@@ -439,6 +439,7 @@ public final class PuppetController: ObservableObject {
     @Published public var stagePuppetOffset: CGSize = .zero
 
     private var customImagePaths: [PuppetPartSlot: String] = [:]
+    private var cachedImageBase64BySlot: [PuppetPartSlot: (id: ObjectIdentifier, b64: String)] = [:]
     private var isRestoringState: Bool = false
 
     /// Control pins per part slot
@@ -593,10 +594,15 @@ public final class PuppetController: ObservableObject {
         if includeImages {
             var b64Map: [String: String] = [:]
             for (slot, img) in partImages {
-                if let tiff = img.tiffRepresentation,
-                   let rep = NSBitmapImageRep(data: tiff),
-                   let png = rep.representation(using: .png, properties: [:]) {
-                    b64Map[slot.rawValue] = png.base64EncodedString()
+                let objID = ObjectIdentifier(img)
+                if let cached = cachedImageBase64BySlot[slot], cached.id == objID {
+                    b64Map[slot.rawValue] = cached.b64
+                } else if let tiff = img.tiffRepresentation,
+                          let rep = NSBitmapImageRep(data: tiff),
+                          let png = rep.representation(using: .png, properties: [:]) {
+                    let b64 = png.base64EncodedString()
+                    cachedImageBase64BySlot[slot] = (objID, b64)
+                    b64Map[slot.rawValue] = b64
                 }
             }
             if !b64Map.isEmpty {
@@ -743,12 +749,12 @@ public final class PuppetController: ObservableObject {
     public func saveCurrentPresetState(immediate: Bool = false) {
         guard !isRestoringState else { return }
         UserDefaults.standard.set(activePreset.rawValue, forKey: Self.activePresetDefaultsKey)
-        let state = buildPersistedState(includeImages: true)
         let fileURL = Self.rigFileURL(for: activePreset)
         let label = characterName.isEmpty ? "Character" : characterName
 
         saveWorkItem?.cancel()
         if immediate {
+            let state = buildPersistedState(includeImages: true)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             if let data = try? encoder.encode(state) {
@@ -756,18 +762,22 @@ public final class PuppetController: ObservableObject {
                 self.lastSavedStatus = "Saved (\(label))"
             }
         } else {
-            let work = DispatchWorkItem {
-                let encoder = JSONEncoder()
-                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-                if let data = try? encoder.encode(state) {
-                    try? data.write(to: fileURL, options: .atomic)
-                    DispatchQueue.main.async { [weak self] in
-                        self?.lastSavedStatus = "Saved (\(label))"
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, !self.isRestoringState else { return }
+                let state = self.buildPersistedState(includeImages: true)
+                DispatchQueue.global(qos: .utility).async {
+                    let encoder = JSONEncoder()
+                    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                    if let data = try? encoder.encode(state) {
+                        try? data.write(to: fileURL, options: .atomic)
+                        DispatchQueue.main.async { [weak self] in
+                            self?.lastSavedStatus = "Saved (\(label))"
+                        }
                     }
                 }
             }
             saveWorkItem = work
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.35, execute: work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
         }
     }
 

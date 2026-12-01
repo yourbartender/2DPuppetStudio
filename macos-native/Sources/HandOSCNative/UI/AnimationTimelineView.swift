@@ -1,9 +1,125 @@
 import SwiftUI
 import AppKit
 
-/// Collapsible bottom Animation Timeline Drawer (shown in 2D Puppet Studio & Full Stage Preview).
-/// Features 3-tier collapsible limbs, high-DPI Dope Sheet, Cubic Bezier Curve Editor,
-/// Live / Recording / Timeline Edit mode indicators, and non-destructive Keyframe Simplification.
+// MARK: - Isolated 60fps Playhead Observers (Keep Dope Sheet & Toolbar at 0 Rebuilds/s During Playback!)
+
+public struct TimelinePlayheadLineView: View {
+    @ObservedObject public var clock: TimelinePlayheadClock
+    public var isRecording: Bool
+    public var timeStart: Double = 0.0
+    public var pixelsPerSecond: CGFloat
+    public var scrollOffsetX: CGFloat
+
+    public init(
+        clock: TimelinePlayheadClock,
+        isRecording: Bool,
+        timeStart: Double = 0.0,
+        pixelsPerSecond: CGFloat,
+        scrollOffsetX: CGFloat
+    ) {
+        self.clock = clock
+        self.isRecording = isRecording
+        self.timeStart = timeStart
+        self.pixelsPerSecond = pixelsPerSecond
+        self.scrollOffsetX = scrollOffsetX
+    }
+
+    public var body: some View {
+        Canvas { ctx, size in
+            let phX = CGFloat(clock.time - timeStart) * pixelsPerSecond - scrollOffsetX
+            guard phX >= -4 && phX <= size.width + 4 else { return }
+            var ph = Path()
+            ph.move(to: CGPoint(x: phX, y: 0))
+            ph.addLine(to: CGPoint(x: phX, y: size.height))
+            ctx.stroke(ph, with: .color(isRecording ? .red : .cyan), lineWidth: 1.5)
+        }
+    }
+}
+
+private struct TimelinePlayheadCapView: View {
+    @ObservedObject var clock: TimelinePlayheadClock
+    var isRecording: Bool
+    var pixelsPerSecond: CGFloat
+    var scrollOffsetX: CGFloat
+
+    var body: some View {
+        Canvas { ctx, size in
+            let phX = CGFloat(clock.time) * pixelsPerSecond - scrollOffsetX
+            guard phX >= -10 && phX <= size.width + 10 else { return }
+            var cap = Path()
+            cap.move(to: CGPoint(x: phX - 5.5, y: 2))
+            cap.addLine(to: CGPoint(x: phX + 5.5, y: 2))
+            cap.addLine(to: CGPoint(x: phX + 5.5, y: 12))
+            cap.addLine(to: CGPoint(x: phX, y: size.height))
+            cap.addLine(to: CGPoint(x: phX - 5.5, y: 12))
+            cap.closeSubpath()
+            ctx.fill(cap, with: .color(isRecording ? .red : .cyan))
+        }
+    }
+}
+
+private struct PlayheadTimecodePillView: View {
+    @ObservedObject var clock: TimelinePlayheadClock
+    var fps: Double
+
+    var body: some View {
+        let frameNum = Int((clock.time * fps).rounded())
+        Text(String(format: "%05.2fs · F%03d", clock.time, frameNum))
+            .font(.system(size: 10, weight: .bold, design: .monospaced))
+            .foregroundStyle(.cyan)
+            .frame(width: 92, alignment: .center)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3.5)
+            .background(Color.black.opacity(0.45))
+            .clipShape(RoundedRectangle(cornerRadius: 5))
+    }
+}
+
+private struct ModeStatusPillView: View {
+    @ObservedObject var clock: TimelinePlayheadClock
+    var isRecording: Bool
+    var isPlaying: Bool
+    var sourceMode: TimelineSourceMode
+
+    private var tint: Color {
+        if isRecording { return .red }
+        switch sourceMode {
+        case .live: return .green
+        case .timeline: return .cyan
+        case .overdub: return .orange
+        }
+    }
+
+    private var label: String {
+        if isRecording {
+            return String(format: "REC %04.1fs", clock.time)
+        }
+        if isPlaying { return "PLAYING" }
+        return sourceMode.badgeTitle
+    }
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(tint)
+                .frame(width: 6.5, height: 6.5)
+            Text(label)
+                .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
+                .foregroundStyle(tint)
+                .lineLimit(1)
+        }
+        .frame(width: 112, alignment: .center)
+        .padding(.vertical, 3.5)
+        .background(tint.opacity(0.14))
+        .clipShape(Capsule())
+        .overlay(Capsule().stroke(tint.opacity(0.55), lineWidth: 1))
+    }
+}
+
+// MARK: - Main Collapsible Animation Timeline Drawer
+
+/// Compact single-bar Animation Timeline Drawer (shown in 2D Puppet Studio & Full Stage Preview).
+/// Uses ONE unified vertical ScrollView so left limb rows and right Dope Sheet lanes stay 100% pixel-aligned.
 public struct AnimationTimelineView: View {
     @ObservedObject public var puppet: PuppetController
     @ObservedObject public var anim: PuppetAnimationController
@@ -13,9 +129,10 @@ public struct AnimationTimelineView: View {
     @State private var drawerHeight: CGFloat = 250
     @State private var pixelsPerSecond: CGFloat = 110
     @State private var scrollOffsetX: CGFloat = 0
-    @State private var verticalScrollOffset: CGFloat = 0
     @State private var recordCountdownTimer: Timer? = nil
+    @State private var showSimplifyPopover: Bool = false
     @State private var statusFlashText: String = ""
+    @State private var keyMonitor: Any? = nil
 
     // Dope Sheet interactive drag state
     @State private var dragMode: DopeDragMode = .none
@@ -23,7 +140,6 @@ public struct AnimationTimelineView: View {
     @State private var keyDragStartSnapshot: AnimationClip? = nil
     @State private var keyDragAnchorX: CGFloat = 0
     @State private var keyDragIDs: Set<String> = []
-    @State private var keyDragDuplicateDone: Bool = false
     @State private var stretchAnchorTime: Double = 0
     @State private var stretchStartSpan: Double = 1.0
     @State private var stretchIsLeftHandle: Bool = false
@@ -31,7 +147,6 @@ public struct AnimationTimelineView: View {
 
     private enum DopeDragMode {
         case none
-        case scrubPlayhead
         case moveKeys
         case stretchKeys
         case marquee
@@ -49,7 +164,7 @@ public struct AnimationTimelineView: View {
 
     private let rowHeight: CGFloat = 26
     private let rulerHeight: CGFloat = 24
-    private let treeWidth: CGFloat = 232
+    private let treeWidth: CGFloat = 228
 
     public init(
         puppet: PuppetController,
@@ -99,7 +214,7 @@ public struct AnimationTimelineView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            // Top Resize Drag Bar
+            // Top Resize Handle
             ZStack {
                 Color.white.opacity(0.05)
                 Capsule()
@@ -111,87 +226,24 @@ public struct AnimationTimelineView: View {
             .gesture(
                 DragGesture(minimumDistance: 2)
                     .onChanged { val in
-                        let next = drawerHeight - val.translation.height
-                        drawerHeight = max(185, min(520, next))
+                        drawerHeight = max(180, min(540, drawerHeight - val.translation.height))
                     }
             )
             .onHover { inside in
                 if inside { NSCursor.resizeUpDown.push() } else { NSCursor.pop() }
             }
 
-            // 1. Transport, Mode Switcher & Recording Strip
-            transportHeaderBar
+            // Single Compact Zero-Shift Control Bar (maximizes vertical space for tracks & curves!)
+            singleCompactHeaderBar
 
             Divider().overlay(Color.white.opacity(0.08))
 
-            // 2. Easing / Keyframe Tools + Optional Quick Face Bar
-            keyframeToolsBar
-
-            // 3. Post-Record Non-Destructive Simplification Banner
-            if anim.showSimplificationBanner, let stats = anim.lastSimplificationStats {
-                simplificationBanner(stats: stats)
+            // Main Body: Curves View OR Unified Row-Locked Tree + Dope Sheet
+            if anim.showCurveEditor {
+                curveEditorSplitBody
+            } else {
+                unifiedDopeSheetBody
             }
-
-            Divider().overlay(Color.white.opacity(0.08))
-
-            // 4. Main Split Body: Collapsible Limb Tree + Dope Sheet / Curve Editor
-            HStack(spacing: 0) {
-                // Left Pane: Collapsible Limb Tree
-                VStack(spacing: 0) {
-                    // Corner Header above tree
-                    HStack(spacing: 6) {
-                        Text("LIMBS & PARTS")
-                            .font(.system(size: 9.5, weight: .bold))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button {
-                            if anim.expandedGroups.count == AnimationGroupID.allCases.count {
-                                anim.expandedGroups.removeAll()
-                            } else {
-                                anim.expandedGroups = Set(AnimationGroupID.allCases)
-                            }
-                        } label: {
-                            Image(systemName: anim.expandedGroups.isEmpty ? "chevron.down.square" : "chevron.up.square")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .help(anim.expandedGroups.isEmpty ? "Expand All Limbs" : "Collapse All Limbs")
-                    }
-                    .padding(.horizontal, 10)
-                    .frame(height: rulerHeight)
-                    .background(Color.black.opacity(0.35))
-
-                    Divider().overlay(Color.white.opacity(0.07))
-
-                    ScrollView(.vertical, showsIndicators: false) {
-                        VStack(spacing: 0) {
-                            ForEach(visibleRows) { row in
-                                treeRowView(row)
-                                    .frame(height: rowHeight)
-                            }
-                        }
-                    }
-                }
-                .frame(width: treeWidth)
-                .background(Color(red: 0.08, green: 0.09, blue: 0.12))
-
-                Divider().overlay(Color.white.opacity(0.10))
-
-                // Right Pane: Dope Sheet OR Curve Editor
-                if anim.showCurveEditor {
-                    AnimationCurveEditorView(
-                        anim: anim,
-                        timeStart: 0.0,
-                        pixelsPerSecond: pixelsPerSecond,
-                        scrollOffsetX: scrollOffsetX
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    dopeSheetPane
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(height: drawerHeight)
         .background(Color(red: 0.07, green: 0.08, blue: 0.11))
@@ -200,20 +252,29 @@ public struct AnimationTimelineView: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .stroke(anim.isRecording ? Color.red.opacity(0.75) : Color.white.opacity(0.12), lineWidth: anim.isRecording ? 1.8 : 1)
         )
+        .onAppear {
+            installKeyboardMonitor()
+        }
         .onDisappear {
+            removeKeyboardMonitor()
             recordCountdownTimer?.invalidate()
             recordCountdownTimer = nil
         }
     }
 
-    // MARK: - 1. Transport & Mode Header Bar
+    // MARK: - Single Compact Zero-Shift Header Bar
 
-    private var transportHeaderBar: some View {
-        HStack(spacing: 8) {
-            // Unmistakable Live / Recording / Timeline Mode Badge
-            modeStatusPill
+    private var singleCompactHeaderBar: some View {
+        HStack(spacing: 6) {
+            // 1. Fixed-width Mode Badge (never shifts horizontally!)
+            ModeStatusPillView(
+                clock: anim.playheadClock,
+                isRecording: anim.isRecording,
+                isPlaying: anim.isPlaying,
+                sourceMode: anim.sourceMode
+            )
 
-            // Source Mode Segmented Switch (Live | Timeline | Overdub)
+            // 2. Fixed-width Source Switcher (Live | Timeline | Overdub)
             HStack(spacing: 2) {
                 ForEach(TimelineSourceMode.allCases) { m in
                     let active = (anim.sourceMode == m)
@@ -228,11 +289,11 @@ public struct AnimationTimelineView: View {
                     } label: {
                         Text(m.label)
                             .font(.system(size: 10, weight: active ? .bold : .medium))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3.5)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
                             .background(active ? sourceModeTint(m) : Color.clear)
                             .foregroundStyle(active ? .black : .secondary)
-                            .clipShape(RoundedRectangle(cornerRadius: 5))
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
                     }
                     .buttonStyle(.plain)
                 }
@@ -241,81 +302,57 @@ public struct AnimationTimelineView: View {
             .background(Color.white.opacity(0.06))
             .clipShape(RoundedRectangle(cornerRadius: 6))
 
-            Divider().frame(height: 16).overlay(Color.white.opacity(0.12))
+            Divider().frame(height: 15).overlay(Color.white.opacity(0.12))
 
-            // Playback Transport Controls
-            HStack(spacing: 3) {
-                Button {
-                    anim.isPlaying = false
-                    anim.playheadTime = anim.activeClip.loopIn ?? 0.0
-                } label: {
-                    Image(systemName: "backward.end.fill").font(.system(size: 10))
+            // 3. Transport Controls
+            HStack(spacing: 2.5) {
+                Button { anim.jumpToStart() } label: {
+                    Image(systemName: "backward.end.fill").font(.system(size: 9.5))
                 }
                 .buttonStyle(.bordered).controlSize(.mini)
-                .help("Jump to Start")
+                .help("Jump to Start (⌘←)")
 
-                Button {
-                    if let prev = anim.activeClip.nearestKeyframeTime(from: anim.playheadTime, forward: false) {
-                        anim.isPlaying = false
-                        anim.sourceMode = .timeline
-                        anim.playheadTime = prev
-                    }
-                } label: {
-                    Image(systemName: "chevron.left.to.line").font(.system(size: 10))
+                Button { anim.jumpToAdjacentKeyframe(forward: false) } label: {
+                    Image(systemName: "chevron.left.to.line").font(.system(size: 9.5))
                 }
                 .buttonStyle(.bordered).controlSize(.mini)
-                .help("Previous Keyframe")
+                .help("Previous Keyframe (⇧←)")
 
                 Button {
-                    if anim.isRecording {
-                        _ = anim.stopRecordingAndSimplify()
-                    } else {
-                        if anim.sourceMode == .live {
-                            anim.sourceMode = .timeline
-                        }
-                        if anim.playheadTime >= anim.activeClip.duration - 0.02 {
-                            anim.playheadTime = 0.0
-                        }
-                        anim.isPlaying.toggle()
-                    }
+                    togglePlayPause()
                 } label: {
                     Image(systemName: anim.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 10.5))
-                        .frame(width: 18)
+                        .font(.system(size: 10))
+                        .frame(width: 16)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(anim.isPlaying ? .cyan : .teal)
                 .controlSize(.mini)
-                .help("Play / Pause Timeline")
+                .help("Play / Pause (Space)")
 
-                Button {
-                    if let next = anim.activeClip.nearestKeyframeTime(from: anim.playheadTime, forward: true) {
-                        anim.isPlaying = false
-                        anim.sourceMode = .timeline
-                        anim.playheadTime = next
-                    }
-                } label: {
-                    Image(systemName: "chevron.right.to.line").font(.system(size: 10))
+                Button { anim.jumpToAdjacentKeyframe(forward: true) } label: {
+                    Image(systemName: "chevron.right.to.line").font(.system(size: 9.5))
                 }
                 .buttonStyle(.bordered).controlSize(.mini)
-                .help("Next Keyframe")
+                .help("Next Keyframe (⇧→)")
 
                 Button {
                     anim.mutateActiveClip(recordUndo: false) { $0.loop.toggle() }
                 } label: {
                     Image(systemName: "repeat")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 9.5, weight: .semibold))
                         .foregroundStyle(anim.activeClip.loop ? .cyan : .secondary)
                 }
                 .buttonStyle(.bordered).controlSize(.mini)
                 .help("Loop Playback")
             }
 
-            // Record & 3s Countdown Record Buttons
-            HStack(spacing: 4) {
+            // 4. Fixed-width Rec / Stop + 3s Countdown (never shifts!)
+            HStack(spacing: 3) {
                 Button {
                     if anim.isRecording {
                         _ = anim.stopRecordingAndSimplify()
+                        flashStatus("Recorded & simplified (\(anim.activeClip.totalKeyframeCount) keys)")
                     } else {
                         startRecordingNow(overdub: anim.sourceMode == .overdub)
                     }
@@ -323,11 +360,11 @@ public struct AnimationTimelineView: View {
                     HStack(spacing: 4) {
                         Circle()
                             .fill(anim.isRecording ? Color.white : Color.red)
-                            .frame(width: 7, height: 7)
+                            .frame(width: 6.5, height: 6.5)
                         Text(anim.isRecording ? "Stop" : "Rec")
-                            .font(.system(size: 10.5, weight: .bold))
+                            .font(.system(size: 10, weight: .bold))
                     }
-                    .padding(.horizontal, 8)
+                    .frame(width: 54)
                     .padding(.vertical, 3.5)
                     .background(anim.isRecording ? Color.red : Color.red.opacity(0.22))
                     .foregroundStyle(anim.isRecording ? .white : .red)
@@ -335,14 +372,12 @@ public struct AnimationTimelineView: View {
                     .overlay(Capsule().stroke(Color.red.opacity(0.65), lineWidth: 1))
                 }
                 .buttonStyle(.plain)
-                .help("Record live camera/video motion onto armed limbs (auto-simplifies on Stop)")
+                .help("Record armed limbs from camera/video")
 
-                Button {
-                    startCountdownRecord()
-                } label: {
-                    Text(anim.recordCountdown > 0 ? "\(anim.recordCountdown)s…" : "3s")
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .padding(.horizontal, 6)
+                Button { startCountdownRecord() } label: {
+                    Text(anim.recordCountdown > 0 ? "\(anim.recordCountdown)s" : "3s")
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .frame(width: 24)
                         .padding(.vertical, 3.5)
                         .background(anim.recordCountdown > 0 ? Color.orange : Color.white.opacity(0.08))
                         .foregroundStyle(anim.recordCountdown > 0 ? .black : .orange)
@@ -350,22 +385,153 @@ public struct AnimationTimelineView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(anim.isRecording)
-                .help("3-second countdown before recording so you can get in frame")
+                .help("3-second countdown record")
             }
 
-            // Timecode & Frame Display
-            let frameNum = Int((anim.playheadTime * anim.activeClip.fps).rounded())
-            Text(String(format: "%05.2fs · F%03d", anim.playheadTime, frameNum))
-                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+            // 5. Fixed-width Timecode Pill (observes ONLY playheadClock!)
+            PlayheadTimecodePillView(clock: anim.playheadClock, fps: anim.activeClip.fps)
+
+            Divider().frame(height: 15).overlay(Color.white.opacity(0.12))
+
+            // 6. Compact Keying, Easing & Simplify Popover
+            Button {
+                anim.autoKeyEnabled.toggle()
+            } label: {
+                Image(systemName: "diamond.fill")
+                    .font(.system(size: 9.5))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+                    .background(anim.autoKeyEnabled ? Color.orange.opacity(0.25) : Color.white.opacity(0.06))
+                    .foregroundStyle(anim.autoKeyEnabled ? .orange : .secondary)
+                    .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .help("Auto-Key: \(anim.autoKeyEnabled ? "ON" : "OFF")")
+
+            Button {
+                stampCurrentPoseForSelectedTrack()
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "plus.diamond.fill").font(.system(size: 9))
+                    Text("Key").font(.system(size: 9.5, weight: .semibold))
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3.5)
+                .background(Color.cyan.opacity(0.18))
                 .foregroundStyle(.cyan)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(Color.black.opacity(0.45))
-                .clipShape(RoundedRectangle(cornerRadius: 5))
+                .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .help("Insert Keyframe at Playhead (K)")
 
-            Spacer()
+            // Easing & Keyframe Actions Menu (compact dropdown, zero bar clutter!)
+            let hasSel = !anim.selectedKeyframeIDs.isEmpty
+            Menu {
+                ForEach([EasingPreset.easeInOut, .easeIn, .easeOut, .linear, .hold], id: \.rawValue) { preset in
+                    Button("Easing: \(preset.label)") {
+                        anim.mutateActiveClip(recordUndo: true) { $0.setEasing(ids: anim.selectedKeyframeIDs, easing: preset) }
+                        flashStatus("Easing → \(preset.label)")
+                    }
+                    .disabled(!hasSel)
+                }
+                Divider()
+                Button("Smooth Selected Glitch Key(s)") {
+                    anim.mutateActiveClip(recordUndo: true) { $0.smoothSelectedKeyframes(ids: anim.selectedKeyframeIDs) }
+                    flashStatus("Smoothed \(anim.selectedKeyframeIDs.count) key(s)")
+                }
+                .disabled(!hasSel)
 
-            // Clip Picker & Options Menu
+                Button("Duplicate Selected (+0.25s)") {
+                    anim.mutateActiveClip(recordUndo: true) { clip in
+                        let newIDs = clip.duplicateKeyframes(ids: anim.selectedKeyframeIDs, deltaTime: 0.25)
+                        anim.selectedKeyframeIDs = newIDs
+                    }
+                }
+                .disabled(!hasSel)
+
+                Button(role: .destructive) {
+                    anim.deleteSelectedKeyframes()
+                } label: {
+                    Label("Delete Selected (⌫)", systemImage: "trash")
+                }
+                .disabled(!hasSel)
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "point.topleft.down.to.point.bottomright.curvepath").font(.system(size: 9.5))
+                    Text(hasSel ? "Ease (\(anim.selectedKeyframeIDs.count))" : "Ease")
+                        .font(.system(size: 9.5, weight: .semibold))
+                    Image(systemName: "chevron.down").font(.system(size: 7.5))
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3.5)
+                .background(hasSel ? Color.yellow.opacity(0.20) : Color.white.opacity(0.07))
+                .foregroundStyle(hasSel ? .yellow : .white.opacity(0.8))
+                .clipShape(Capsule())
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+
+            // Simplify & De-Glitch Popover (hidden under 1 clean button until clicked!)
+            Button {
+                showSimplifyPopover.toggle()
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "sparkles").font(.system(size: 9.5))
+                    Text("Simplify").font(.system(size: 9.5, weight: .semibold))
+                    if anim.showSimplificationBanner {
+                        Circle().fill(Color.teal).frame(width: 5, height: 5)
+                    }
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3.5)
+                .background(showSimplifyPopover || anim.showSimplificationBanner ? Color.teal.opacity(0.22) : Color.white.opacity(0.07))
+                .foregroundStyle(showSimplifyPopover || anim.showSimplificationBanner ? .teal : .white.opacity(0.8))
+                .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .popover(isPresented: $showSimplifyPopover, arrowEdge: .top) {
+                simplifyPopoverContent
+            }
+            .help("Simplify keyframes & scrub tracking glitches")
+
+            Spacer(minLength: 4)
+
+            if !statusFlashText.isEmpty {
+                Text(statusFlashText)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.teal)
+                    .lineLimit(1)
+            }
+
+            // 7. Dope Sheet / Curves Toggle
+            HStack(spacing: 2) {
+                Button { anim.showCurveEditor = false } label: {
+                    Text("Dope")
+                        .font(.system(size: 9.5, weight: !anim.showCurveEditor ? .bold : .medium))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(!anim.showCurveEditor ? Color.cyan : Color.clear)
+                        .foregroundStyle(!anim.showCurveEditor ? .black : .secondary)
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                }
+                .buttonStyle(.plain)
+
+                Button { anim.showCurveEditor = true } label: {
+                    Text("Curves")
+                        .font(.system(size: 9.5, weight: anim.showCurveEditor ? .bold : .medium))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(anim.showCurveEditor ? Color.cyan : Color.clear)
+                        .foregroundStyle(anim.showCurveEditor ? .black : .secondary)
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(2)
+            .background(Color.white.opacity(0.06))
+            .clipShape(RoundedRectangle(cornerRadius: 5))
+
+            // 8. Clip Selector Menu
             Menu {
                 ForEach(anim.clips) { clip in
                     Button {
@@ -391,14 +557,14 @@ public struct AnimationTimelineView: View {
                     Label("Import Clip (.puppetanim.json)…", systemImage: "square.and.arrow.down")
                 }
             } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "film").font(.system(size: 10))
+                HStack(spacing: 3) {
+                    Image(systemName: "film").font(.system(size: 9.5))
                     Text(anim.activeClip.name)
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(.system(size: 9.5, weight: .semibold))
                         .lineLimit(1)
-                    Image(systemName: "chevron.down").font(.system(size: 8))
+                    Image(systemName: "chevron.down").font(.system(size: 7.5))
                 }
-                .padding(.horizontal, 7)
+                .padding(.horizontal, 6)
                 .padding(.vertical, 3.5)
                 .background(Color.white.opacity(0.08))
                 .clipShape(Capsule())
@@ -406,25 +572,38 @@ public struct AnimationTimelineView: View {
             .menuStyle(.borderlessButton)
             .fixedSize()
 
-            // Playback Options Menu (Idle Motion, Auto-Blink, De-Glitch, FPS, Duration)
+            // 9. Compact Options Menu (Onion Skin, Idle Motion, Auto-Blink, Face Stamp, Zoom, Duration, FPS)
             Menu {
-                Toggle("Idle Motion During Playback", isOn: Binding(
+                Toggle("Onion Skinning (Paused)", isOn: $anim.onionSkinEnabled)
+                Toggle("Idle Motion on Playback", isOn: Binding(
                     get: { anim.activeClip.applyIdleMotionDuringPlayback ?? false },
                     set: { v in anim.mutateActiveClip(recordUndo: false) { $0.applyIdleMotionDuringPlayback = v } }
                 ))
-                Toggle("Auto-Blink During Playback", isOn: Binding(
+                Toggle("Auto-Blink on Playback", isOn: Binding(
                     get: { anim.activeClip.applyAutoBlinkDuringPlayback ?? false },
                     set: { v in anim.mutateActiveClip(recordUndo: false) { $0.applyAutoBlinkDuringPlayback = v } }
                 ))
                 Divider()
-                Button {
-                    let removed = anim.deglitchActiveClip(strength: 1.0)
-                    flashStatus(removed > 0 ? "Removed \(removed) tracking glitch keys" : "No tracking spikes found")
-                } label: {
-                    Label("De-Glitch Clip (Remove Spikes)", systemImage: "wand.and.stars")
+                Menu("Stamp Mouth Viseme @ Playhead") {
+                    ForEach([(MouthViseme.neutral, "Neutral (M)"), (.ah, "Ah (Open)"), (.oh, "Oh (Round)"), (.smile, "Smile (Ee)")], id: \.1) { item in
+                        Button(item.1) {
+                            anim.sourceMode = .timeline
+                            anim.mutateActiveClip(recordUndo: true) { clip in
+                                clip.setDiscreteKeyframe(channelID: AnimationTrackRegistry.Ch.viseme, time: anim.playheadTime, value: item.0.rawValue)
+                                let openVal: Double = (item.0 == .ah) ? 0.72 : (item.0 == .oh ? 0.45 : 0.0)
+                                clip.setScalarKeyframe(channelID: AnimationTrackRegistry.Ch.mouthOpen, time: anim.playheadTime, value: openVal)
+                            }
+                        }
+                    }
                 }
                 Divider()
-                Menu("Clip Duration (\(String(format: "%.0fs", anim.activeClip.duration)))") {
+                Menu("Timeline Zoom (\(Int(pixelsPerSecond)) px/s)") {
+                    Button("Zoom Out (50 px/s)") { pixelsPerSecond = 50 }
+                    Button("Normal (110 px/s)") { pixelsPerSecond = 110 }
+                    Button("Zoom In (190 px/s)") { pixelsPerSecond = 190 }
+                    Button("Close-Up (260 px/s)") { pixelsPerSecond = 260 }
+                }
+                Menu("Clip Duration (\(Int(anim.activeClip.duration))s)") {
                     ForEach([3.0, 6.0, 10.0, 15.0, 30.0, 60.0], id: \.self) { dur in
                         Button("\(Int(dur)) seconds") {
                             anim.mutateActiveClip(recordUndo: false) { $0.duration = dur }
@@ -444,58 +623,153 @@ public struct AnimationTimelineView: View {
                     }
                 }
             } label: {
-                HStack(spacing: 3) {
-                    Image(systemName: "slider.horizontal.3").font(.system(size: 10))
-                    Text("Options").font(.system(size: 10.5, weight: .medium))
-                }
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3.5)
-                .background(Color.white.opacity(0.08))
-                .clipShape(Capsule())
+                Image(systemName: "gearshape.fill")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.white.opacity(0.82))
+                    .padding(5)
+                    .background(Color.white.opacity(0.08))
+                    .clipShape(Circle())
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
+            .help("Timeline Options (Idle Motion, Auto-Blink, Onion Skin, Zoom, FPS, Duration)")
 
-            // Close Drawer Button
-            Button {
-                onClose()
-            } label: {
+            Button { onClose() } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .bold))
+                    .font(.system(size: 9.5, weight: .bold))
                     .foregroundStyle(.secondary)
                     .padding(5)
                     .background(Color.white.opacity(0.06))
                     .clipShape(Circle())
             }
             .buttonStyle(.plain)
-            .help("Hide Timeline Drawer")
+            .help("Hide Timeline Drawer (⌘T)")
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(Color.black.opacity(0.28))
+        .padding(.vertical, 5)
+        .background(Color.black.opacity(0.30))
     }
 
-    private var modeStatusPill: some View {
-        let isRec = anim.isRecording
-        let color: Color = isRec ? .red : sourceModeTint(anim.sourceMode)
-        let text: String = isRec
-            ? String(format: "REC %.1fs", anim.playheadTime)
-            : (anim.isPlaying ? "PLAYING" : anim.sourceMode.badgeTitle)
+    // MARK: - Simplify & De-Glitch Popover
 
-        return HStack(spacing: 5) {
-            Circle()
-                .fill(color)
-                .frame(width: 7, height: 7)
-            Text(text)
-                .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
-                .foregroundStyle(color)
+    private var simplifyPopoverContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Keyframe Simplification & De-Glitch", systemImage: "sparkles")
+                    .font(.system(size: 12, weight: .bold))
+                Spacer()
+                Text("\(anim.activeClip.totalKeyframeCount) keys")
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.teal)
+            }
+
+            if let stats = anim.lastSimplificationStats, anim.hasLastRawTake {
+                Text(
+                    String(
+                        format: "Last take: %d raw frames → %d keyframes (%.0f%% reduced)%@",
+                        stats.rawFrameCount,
+                        stats.outputKeyframeCount,
+                        stats.reductionPercent,
+                        stats.scrubbedGlitchFrames > 0 ? " · \(stats.scrubbedGlitchFrames) glitches scrubbed" : ""
+                    )
+                )
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+            } else {
+                Text("Record a take to adjust live simplification, or run De-Glitch on existing keyframes.")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+            }
+
+            // Preset pills (applies to last take if present)
+            HStack(spacing: 5) {
+                ForEach(SimplificationPreset.allCases) { preset in
+                    let active = anim.simplificationOptions.preset == preset
+                    Button {
+                        var opts = anim.simplificationOptions
+                        opts.preset = preset
+                        opts.toleranceMultiplier = preset.toleranceMultiplier
+                        anim.simplificationOptions = opts
+                        if anim.hasLastRawTake {
+                            _ = anim.reapplySimplificationToLastTake(options: opts)
+                        }
+                    } label: {
+                        Text(preset.label)
+                            .font(.system(size: 10.5, weight: active ? .bold : .medium))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(active ? Color.teal : Color.white.opacity(0.08))
+                            .foregroundStyle(active ? .black : .primary)
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Simplification Tolerance")
+                        .font(.system(size: 10.5, weight: .medium))
+                    Spacer()
+                    Text(String(format: "%.2f×", anim.simplificationOptions.toleranceMultiplier))
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.cyan)
+                }
+                Slider(
+                    value: Binding(
+                        get: { anim.simplificationOptions.toleranceMultiplier },
+                        set: { v in
+                            var opts = anim.simplificationOptions
+                            opts.toleranceMultiplier = v
+                            anim.simplificationOptions = opts
+                            if anim.hasLastRawTake {
+                                _ = anim.reapplySimplificationToLastTake(options: opts)
+                            }
+                        }
+                    ),
+                    in: 0.0...3.0
+                )
+                .disabled(!anim.hasLastRawTake)
+            }
+
+            Toggle("Auto-Scrub Tracking Glitches on Record", isOn: Binding(
+                get: { anim.simplificationOptions.enableGlitchFilter },
+                set: { flag in
+                    var opts = anim.simplificationOptions
+                    opts.enableGlitchFilter = flag
+                    anim.simplificationOptions = opts
+                    if anim.hasLastRawTake {
+                        _ = anim.reapplySimplificationToLastTake(options: opts)
+                    }
+                }
+            ))
+            .font(.system(size: 11))
+
+            Divider()
+
+            HStack {
+                Button {
+                    let removed = anim.deglitchActiveClip(strength: 1.0)
+                    flashStatus(removed > 0 ? "Scrubbed \(removed) glitch keys" : "No spikes detected")
+                } label: {
+                    Label("De-Glitch Active Clip Now", systemImage: "wand.and.stars")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.teal)
+                .controlSize(.small)
+
+                Spacer()
+
+                Button("Close") {
+                    anim.showSimplificationBanner = false
+                    showSimplifyPopover = false
+                }
+                .controlSize(.small)
+            }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(color.opacity(0.14))
-        .clipShape(Capsule())
-        .overlay(Capsule().stroke(color.opacity(0.55), lineWidth: 1))
-        .fixedSize()
+        .padding(14)
+        .frame(width: 340)
     }
 
     private func sourceModeTint(_ mode: TimelineSourceMode) -> Color {
@@ -506,296 +780,318 @@ public struct AnimationTimelineView: View {
         }
     }
 
-    // MARK: - 2. Keyframe Tools, Easing Presets & Quick Face Bar
+    // MARK: - Unified Row-Locked Body (ONE Single Vertical ScrollView = 100% Pixel-Exact Row Alignment!)
 
-    private var keyframeToolsBar: some View {
-        HStack(spacing: 7) {
-            // Auto-Key & Insert Key
-            Button {
-                anim.autoKeyEnabled.toggle()
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "diamond.fill").font(.system(size: 8.5))
-                    Text("Auto-Key").font(.system(size: 10, weight: .semibold))
-                }
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(anim.autoKeyEnabled ? Color.orange.opacity(0.24) : Color.white.opacity(0.06))
-                .foregroundStyle(anim.autoKeyEnabled ? .orange : .secondary)
-                .clipShape(Capsule())
+    private var unifiedDopeSheetBody: some View {
+        let rows = visibleRows
+        let totalRowsHeight = max(rowHeight * 6, CGFloat(rows.count) * rowHeight)
+
+        return GeometryReader { geo in
+            let laneW = max(200, geo.size.width - treeWidth - 1)
+            let maxScroll = max(0, CGFloat(anim.activeClip.duration + 1.5) * pixelsPerSecond - laneW + 40)
+            let timeToX: (Double) -> CGFloat = { t in
+                CGFloat(t) * pixelsPerSecond - scrollOffsetX
             }
-            .buttonStyle(.plain)
-            .help("Automatically create/update keyframes when moving limbs on stage in Animate mode")
-
-            Button {
-                stampCurrentPoseForSelectedTrack()
-            } label: {
-                HStack(spacing: 3) {
-                    Image(systemName: "plus.diamond.fill").font(.system(size: 9.5))
-                    Text("Key").font(.system(size: 10, weight: .semibold))
-                }
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(Color.cyan.opacity(0.18))
-                .foregroundStyle(.cyan)
-                .clipShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .help("Insert a keyframe at the current playhead for the selected limb/sub-track")
-
-            Button {
-                anim.onionSkinEnabled.toggle()
-            } label: {
-                HStack(spacing: 3) {
-                    Image(systemName: "square.on.square.dashed").font(.system(size: 9.5))
-                    Text("Onion").font(.system(size: 10, weight: .medium))
-                }
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(anim.onionSkinEnabled ? Color.purple.opacity(0.28) : Color.white.opacity(0.06))
-                .foregroundStyle(anim.onionSkinEnabled ? .purple : .secondary)
-                .clipShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .help("Show translucent cyan/amber ghosts of previous & next keyframes on stage")
-
-            Divider().frame(height: 14).overlay(Color.white.opacity(0.12))
-
-            // Easing Quick-Buttons (apply to selected keyframes)
-            let hasSel = !anim.selectedKeyframeIDs.isEmpty
-            HStack(spacing: 3) {
-                Text("Ease:")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                ForEach([EasingPreset.linear, .easeInOut, .easeIn, .easeOut, .hold], id: \.rawValue) { preset in
-                    Button {
-                        anim.mutateActiveClip(recordUndo: true) { clip in
-                            clip.setEasing(ids: anim.selectedKeyframeIDs, easing: preset)
-                        }
-                        flashStatus("Set easing → \(preset.label)")
-                    } label: {
-                        Text(preset.shortLabel)
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2.5)
-                            .background(hasSel ? Color.white.opacity(0.11) : Color.white.opacity(0.04))
-                            .foregroundStyle(hasSel ? .white : .secondary.opacity(0.5))
-                            .clipShape(RoundedRectangle(cornerRadius: 4))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!hasSel)
-                }
+            let xToTime: (CGFloat) -> Double = { x in
+                max(0.0, Double((x + scrollOffsetX) / max(10, pixelsPerSecond)))
             }
 
-            if hasSel {
-                Button {
-                    anim.mutateActiveClip(recordUndo: true) { clip in
-                        clip.smoothSelectedKeyframes(ids: anim.selectedKeyframeIDs)
-                    }
-                    flashStatus("Smoothed \(anim.selectedKeyframeIDs.count) key(s)")
-                } label: {
-                    Label("Smooth", systemImage: "waveform.path")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2.5)
-                        .background(Color.teal.opacity(0.22))
-                        .foregroundStyle(.teal)
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
-                }
-                .buttonStyle(.plain)
-                .help("Smooth out faulty glitch keyframe(s) between their neighbors")
-
-                Button {
-                    let ids = anim.selectedKeyframeIDs
-                    anim.mutateActiveClip(recordUndo: true) { $0.deleteKeyframes(ids: ids) }
-                    anim.selectedKeyframeIDs.removeAll()
-                } label: {
-                    Image(systemName: "trash")
-                        .font(.system(size: 10))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2.5)
-                        .background(Color.red.opacity(0.20))
-                        .foregroundStyle(.red)
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
-                }
-                .buttonStyle(.plain)
-                .help("Delete Selected Keyframes")
-            }
-
-            // Quick Face Viseme Stamp buttons when Head & Face is selected in Timeline mode
-            if anim.selectedSubTrackID?.hasPrefix("headFace.") == true {
-                Divider().frame(height: 14).overlay(Color.white.opacity(0.12))
-                HStack(spacing: 3) {
-                    Text("Mouth:")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                    ForEach([(MouthViseme.neutral, "M"), (.ah, "Ah"), (.oh, "Oh"), (.smile, "Ee")], id: \.1) { item in
+            VStack(spacing: 0) {
+                // Fixed Top Header Row: Left "LIMBS & PARTS" + Right Time Ruler
+                HStack(spacing: 0) {
+                    HStack(spacing: 6) {
+                        Text("LIMBS & PARTS")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
                         Button {
-                            anim.sourceMode = .timeline
-                            anim.mutateActiveClip(recordUndo: true) { clip in
-                                clip.setDiscreteKeyframe(channelID: AnimationTrackRegistry.Ch.viseme, time: anim.playheadTime, value: item.0.rawValue)
-                                let openVal: Double = (item.0 == .ah) ? 0.72 : (item.0 == .oh ? 0.45 : 0.0)
-                                clip.setScalarKeyframe(channelID: AnimationTrackRegistry.Ch.mouthOpen, time: anim.playheadTime, value: openVal)
+                            if anim.expandedGroups.count == AnimationGroupID.allCases.count {
+                                anim.expandedGroups.removeAll()
+                            } else {
+                                anim.expandedGroups = Set(AnimationGroupID.allCases)
                             }
                         } label: {
-                            Text(item.1)
-                                .font(.system(size: 9.5, weight: .bold))
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background(Color.orange.opacity(0.18))
-                                .foregroundStyle(.orange)
-                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                            Image(systemName: anim.expandedGroups.isEmpty ? "chevron.down.square" : "chevron.up.square")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
+                        .help(anim.expandedGroups.isEmpty ? "Expand All Limbs" : "Collapse All Limbs")
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(width: treeWidth, height: rulerHeight)
+                    .background(Color.black.opacity(0.36))
+
+                    Rectangle()
+                        .fill(Color.white.opacity(0.10))
+                        .frame(width: 1, height: rulerHeight)
+
+                    // Time Ruler (Static ticks + isolated 60fps Playhead Cap!)
+                    ZStack(alignment: .leading) {
+                        Canvas { ctx, size in
+                            ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(Color.black.opacity(0.38)))
+                            let dur = anim.activeClip.duration
+                            let endX = timeToX(dur)
+                            if endX < size.width {
+                                ctx.fill(
+                                    Path(CGRect(x: max(0, endX), y: 0, width: max(0, size.width - max(0, endX)), height: size.height)),
+                                    with: .color(Color.black.opacity(0.35))
+                                )
+                            }
+                            let stepSec: Double = pixelsPerSecond >= 140 ? 0.25 : (pixelsPerSecond >= 80 ? 0.5 : 1.0)
+                            var t = 0.0
+                            while t <= dur + 2.0 {
+                                let x = timeToX(t)
+                                if x >= -20 && x <= size.width + 20 {
+                                    let isWhole = abs(t - t.rounded()) < 1e-4
+                                    var tick = Path()
+                                    tick.move(to: CGPoint(x: x, y: isWhole ? 6 : 14))
+                                    tick.addLine(to: CGPoint(x: x, y: size.height))
+                                    ctx.stroke(tick, with: .color(.white.opacity(isWhole ? 0.35 : 0.16)), lineWidth: 1)
+                                    if isWhole || stepSec <= 0.5 {
+                                        let label = isWhole ? String(format: "%.0fs", t) : String(format: "%.1f", t)
+                                        ctx.draw(
+                                            Text(label)
+                                                .font(.system(size: 9, design: .monospaced))
+                                                .foregroundStyle(.white.opacity(isWhole ? 0.72 : 0.42)),
+                                            at: CGPoint(x: x + 11, y: 8)
+                                        )
+                                    }
+                                }
+                                t += stepSec
+                            }
+                        }
+                        .id("\(Int(anim.activeClip.duration * 10))-\(Int(pixelsPerSecond))-\(Int(scrollOffsetX))")
+
+                        TimelinePlayheadCapView(
+                            clock: anim.playheadClock,
+                            isRecording: anim.isRecording,
+                            pixelsPerSecond: pixelsPerSecond,
+                            scrollOffsetX: scrollOffsetX
+                        )
+                        .allowsHitTesting(false)
+                    }
+                    .frame(width: laneW, height: rulerHeight)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { val in
+                                anim.isPlaying = false
+                                anim.sourceMode = .timeline
+                                anim.playheadTime = max(0.0, min(anim.activeClip.duration, xToTime(val.location.x)))
+                            }
+                    )
+                }
+
+                Divider().overlay(Color.white.opacity(0.08))
+
+                // ONE UNIFIED VERTICAL SCROLLVIEW: Left Limb Tree + Right Dope Sheet move together 1:1!
+                ScrollView(.vertical, showsIndicators: true) {
+                    HStack(alignment: .top, spacing: 0) {
+                        // Left Pane: Collapsible Limb Tree
+                        VStack(spacing: 0) {
+                            ForEach(Array(rows.enumerated()), id: \.element.id) { idx, row in
+                                treeRowView(row, rowIndex: idx)
+                                    .frame(width: treeWidth, height: rowHeight)
+                            }
+                        }
+                        .background(Color(red: 0.08, green: 0.09, blue: 0.12))
+
+                        Rectangle()
+                            .fill(Color.white.opacity(0.10))
+                            .frame(width: 1, height: totalRowsHeight)
+
+                        // Right Pane: Pixel-Aligned Dope Sheet Lanes + Isolated 60fps Playhead Line
+                        ZStack(alignment: .topLeading) {
+                            Canvas { ctx, size in
+                                let clip = anim.activeClip
+                                let dur = clip.duration
+                                let endX = timeToX(dur)
+                                if endX < size.width {
+                                    ctx.fill(
+                                        Path(CGRect(x: max(0, endX), y: 0, width: max(0, size.width - max(0, endX)), height: size.height)),
+                                        with: .color(Color.black.opacity(0.28))
+                                    )
+                                }
+
+                                // Vertical second gridlines
+                                let maxSec = Int(ceil(dur)) + 2
+                                for s in 0...maxSec {
+                                    let x = timeToX(Double(s))
+                                    if x < 0 || x > size.width { continue }
+                                    var p = Path()
+                                    p.move(to: CGPoint(x: x, y: 0))
+                                    p.addLine(to: CGPoint(x: x, y: size.height))
+                                    ctx.stroke(p, with: .color(.white.opacity(0.05)), lineWidth: 1)
+                                }
+
+                                // Row backgrounds & keyframe glyphs (exact 1:1 rowHeight match!)
+                                for (rowIdx, row) in rows.enumerated() {
+                                    let yTop = CGFloat(rowIdx) * rowHeight
+                                    let yMid = yTop + rowHeight * 0.5
+                                    let groupColor = Color(hexString: row.group.accentHex)
+
+                                    if row.isGroupHeader {
+                                        ctx.fill(
+                                            Path(CGRect(x: 0, y: yTop, width: size.width, height: rowHeight)),
+                                            with: .color(.white.opacity(0.045))
+                                        )
+                                    } else if anim.selectedSubTrackID == row.subTrack?.id {
+                                        ctx.fill(
+                                            Path(CGRect(x: 0, y: yTop, width: size.width, height: rowHeight)),
+                                            with: .color(.cyan.opacity(0.09))
+                                        )
+                                    } else if rowIdx % 2 == 1 {
+                                        ctx.fill(
+                                            Path(CGRect(x: 0, y: yTop, width: size.width, height: rowHeight)),
+                                            with: .color(.white.opacity(0.015))
+                                        )
+                                    }
+
+                                    var sep = Path()
+                                    sep.move(to: CGPoint(x: 0, y: yTop + rowHeight))
+                                    sep.addLine(to: CGPoint(x: size.width, y: yTop + rowHeight))
+                                    ctx.stroke(sep, with: .color(.white.opacity(0.06)), lineWidth: 0.5)
+
+                                    let summaryTimes = clip.summaryTimestamps(forChannels: row.channelIDs)
+                                    for t in summaryTimes {
+                                        let x = timeToX(t)
+                                        if x < -14 || x > size.width + 14 { continue }
+                                        let idsHere = clip.keyframeIDs(inChannels: row.channelIDs, atTime: t)
+                                        let isSel = !idsHere.isDisjoint(with: anim.selectedKeyframeIDs)
+
+                                        if row.isGroupHeader {
+                                            drawDiamond(
+                                                ctx: &ctx,
+                                                center: CGPoint(x: x, y: yMid),
+                                                radius: isSel ? 5.8 : 4.7,
+                                                fill: isSel ? .yellow : groupColor.opacity(0.90),
+                                                hollow: !isSel && anim.expandedGroups.contains(row.group)
+                                            )
+                                        } else {
+                                            let repEasing = representativeEasing(clip: clip, channels: row.channelIDs, atTime: t)
+                                            drawKeyframeGlyph(
+                                                ctx: &ctx,
+                                                center: CGPoint(x: x, y: yMid),
+                                                easing: repEasing,
+                                                color: isSel ? .yellow : groupColor,
+                                                selected: isSel
+                                            )
+                                            if let badge = discreteBadgeLabel(clip: clip, channels: row.channelIDs, atTime: t) {
+                                                ctx.draw(
+                                                    Text(badge)
+                                                        .font(.system(size: 8, weight: .bold, design: .monospaced))
+                                                        .foregroundStyle(.white.opacity(0.85)),
+                                                    at: CGPoint(x: x + 15, y: yMid)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Selection Time-Stretch Brackets
+                                if let selSpan = selectedTimeSpan(), selSpan.maxT - selSpan.minT > 0.04 {
+                                    let xL = timeToX(selSpan.minT) - 9
+                                    let xR = timeToX(selSpan.maxT) + 9
+                                    for bx in [xL, xR] {
+                                        var bp = Path()
+                                        bp.move(to: CGPoint(x: bx, y: 4))
+                                        bp.addLine(to: CGPoint(x: bx, y: size.height - 4))
+                                        ctx.stroke(bp, with: .color(.yellow.opacity(0.55)), style: StrokeStyle(lineWidth: 2, dash: [4, 3]))
+                                    }
+                                }
+
+                                // Marquee Box Select
+                                if let mRect = marqueeRect {
+                                    ctx.fill(Path(mRect), with: .color(.cyan.opacity(0.14)))
+                                    ctx.stroke(Path(mRect), with: .color(.cyan.opacity(0.85)), lineWidth: 1)
+                                }
+                            }
+                            .id("\(anim.clipRevision)-\(rows.count)-\(anim.selectedKeyframeIDs.count)-\(anim.selectedSubTrackID ?? "")-\(Int(pixelsPerSecond))-\(Int(scrollOffsetX))-\(marqueeRect != nil ? 1 : 0)")
+                            .frame(width: laneW, height: totalRowsHeight)
+                            .gesture(
+                                DragGesture(minimumDistance: 0)
+                                    .onChanged { val in
+                                        handleDopeSheetDragChanged(val: val, rows: rows, timeToX: timeToX, xToTime: xToTime)
+                                    }
+                                    .onEnded { val in
+                                        handleDopeSheetDragEnded(val: val, rows: rows, timeToX: timeToX, xToTime: xToTime)
+                                    }
+                            )
+                            .contextMenu { dopeSheetContextMenu }
+
+                            // Isolated 60fps Playhead Vertical Needle (redraws ONLY this 1.5px line during playback!)
+                            TimelinePlayheadLineView(
+                                clock: anim.playheadClock,
+                                isRecording: anim.isRecording,
+                                pixelsPerSecond: pixelsPerSecond,
+                                scrollOffsetX: scrollOffsetX
+                            )
+                            .frame(width: laneW, height: totalRowsHeight)
+                            .allowsHitTesting(false)
+
+                            if !dragHudLabel.isEmpty {
+                                Text(dragHudLabel)
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(.black)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.yellow.opacity(0.95))
+                                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                                    .padding(6)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                        .frame(width: laneW, height: totalRowsHeight)
                     }
                 }
-            }
 
-            Spacer()
-
-            if !statusFlashText.isEmpty {
-                Text(statusFlashText)
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(.teal)
-                    .lineLimit(1)
-            }
-
-            // Dope Sheet / Curves View Switch
-            HStack(spacing: 2) {
-                Button { anim.showCurveEditor = false } label: {
-                    Text("Dope Sheet")
-                        .font(.system(size: 9.5, weight: !anim.showCurveEditor ? .bold : .medium))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(!anim.showCurveEditor ? Color.cyan : Color.clear)
-                        .foregroundStyle(!anim.showCurveEditor ? .black : .secondary)
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
-                }
-                .buttonStyle(.plain)
-
-                Button { anim.showCurveEditor = true } label: {
-                    Text("Curves")
-                        .font(.system(size: 9.5, weight: anim.showCurveEditor ? .bold : .medium))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(anim.showCurveEditor ? Color.cyan : Color.clear)
-                        .foregroundStyle(anim.showCurveEditor ? .black : .secondary)
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(2)
-            .background(Color.white.opacity(0.06))
-            .clipShape(RoundedRectangle(cornerRadius: 5))
-
-            // Horizontal Timeline Zoom
-            HStack(spacing: 3) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(.secondary)
-                Slider(value: $pixelsPerSecond, in: 40...280)
-                    .frame(width: 64)
-                    .controlSize(.mini)
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 4)
-        .background(Color.black.opacity(0.18))
-    }
-
-    // MARK: - 3. Post-Record Simplification & Glitch Banner
-
-    private func simplificationBanner(stats: SimplificationStats) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: "sparkles")
-                .font(.system(size: 11))
-                .foregroundStyle(.teal)
-
-            Text(
-                String(
-                    format: "Simplified %d frames → %d keys (%.0f%% fewer)%@",
-                    stats.rawFrameCount,
-                    stats.outputKeyframeCount,
-                    stats.reductionPercent,
-                    stats.scrubbedGlitchFrames > 0 ? " · \(stats.scrubbedGlitchFrames) glitches scrubbed" : ""
-                )
-            )
-            .font(.system(size: 10.5, weight: .semibold))
-            .foregroundStyle(.white)
-            .lineLimit(1)
-
-            // Preset pills
-            HStack(spacing: 3) {
-                ForEach(SimplificationPreset.allCases) { preset in
-                    let active = anim.simplificationOptions.preset == preset
-                    Button {
-                        var opts = anim.simplificationOptions
-                        opts.preset = preset
-                        opts.toleranceMultiplier = preset.toleranceMultiplier
-                        _ = anim.reapplySimplificationToLastTake(options: opts)
-                    } label: {
-                        Text(preset.label)
-                            .font(.system(size: 9.5, weight: active ? .bold : .medium))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2.5)
-                            .background(active ? Color.teal : Color.white.opacity(0.08))
-                            .foregroundStyle(active ? .black : .white.opacity(0.85))
-                            .clipShape(Capsule())
+                // Horizontal Scrollbar (only when timeline exceeds viewport width)
+                if maxScroll > 2 {
+                    HStack(spacing: 6) {
+                        Spacer().frame(width: treeWidth)
+                        Slider(value: $scrollOffsetX, in: 0...maxScroll)
+                            .controlSize(.mini)
                     }
-                    .buttonStyle(.plain)
-                }
-            }
-
-            // Live continuous tolerance slider
-            Slider(
-                value: Binding(
-                    get: { anim.simplificationOptions.toleranceMultiplier },
-                    set: { v in
-                        var opts = anim.simplificationOptions
-                        opts.toleranceMultiplier = v
-                        _ = anim.reapplySimplificationToLastTake(options: opts)
-                    }
-                ),
-                in: 0.0...3.0
-            )
-            .frame(width: 78)
-            .controlSize(.mini)
-            .help("Slide left for more detail, right for fewer cleaner keyframes")
-
-            Toggle("De-Glitch", isOn: Binding(
-                get: { anim.simplificationOptions.enableGlitchFilter },
-                set: { flag in
-                    var opts = anim.simplificationOptions
-                    opts.enableGlitchFilter = flag
-                    _ = anim.reapplySimplificationToLastTake(options: opts)
-                }
-            ))
-            .toggleStyle(.checkbox)
-            .font(.system(size: 10))
-
-            Spacer()
-
-            Button {
-                anim.showSimplificationBanner = false
-            } label: {
-                Text("Done")
-                    .font(.system(size: 10, weight: .bold))
                     .padding(.horizontal, 8)
-                    .padding(.vertical, 2.5)
-                    .background(Color.teal.opacity(0.25))
-                    .foregroundStyle(.teal)
-                    .clipShape(Capsule())
+                    .padding(.vertical, 2)
+                    .background(Color.black.opacity(0.32))
+                }
             }
-            .buttonStyle(.plain)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(Color.teal.opacity(0.11))
     }
 
-    // MARK: - 4A. Left Collapsible Limb Tree Row
+    // MARK: - Curves View Split Body
 
-    private func treeRowView(_ row: TimelineRowItem) -> some View {
+    private var curveEditorSplitBody: some View {
+        let rows = visibleRows
+        return HStack(spacing: 0) {
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 0) {
+                    ForEach(Array(rows.enumerated()), id: \.element.id) { idx, row in
+                        treeRowView(row, rowIndex: idx)
+                            .frame(width: treeWidth, height: rowHeight)
+                    }
+                }
+            }
+            .frame(width: treeWidth)
+            .background(Color(red: 0.08, green: 0.09, blue: 0.12))
+
+            Rectangle().fill(Color.white.opacity(0.10)).frame(width: 1)
+
+            AnimationCurveEditorView(
+                anim: anim,
+                timeStart: 0.0,
+                pixelsPerSecond: pixelsPerSecond,
+                scrollOffsetX: scrollOffsetX
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    // MARK: - Left Tree Row View
+
+    private func treeRowView(_ row: TimelineRowItem, rowIndex: Int) -> some View {
         let isExpanded = anim.expandedGroups.contains(row.group)
         let isSelectedSub = (!row.isGroupHeader && anim.selectedSubTrackID == row.subTrack?.id)
         let groupColor = Color(hexString: row.group.accentHex)
@@ -803,11 +1099,8 @@ public struct AnimationTimelineView: View {
         return HStack(spacing: 5) {
             if row.isGroupHeader {
                 Button {
-                    if isExpanded {
-                        anim.expandedGroups.remove(row.group)
-                    } else {
-                        anim.expandedGroups.insert(row.group)
-                    }
+                    if isExpanded { anim.expandedGroups.remove(row.group) }
+                    else { anim.expandedGroups.insert(row.group) }
                 } label: {
                     Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                         .font(.system(size: 9, weight: .bold))
@@ -828,25 +1121,20 @@ public struct AnimationTimelineView: View {
 
                 Spacer(minLength: 2)
 
-                // Group Record Arm (●), Mute (M), Solo (S)
                 let armed = anim.activeClip.armedGroupSet.contains(row.group)
                 let muted = anim.activeClip.mutedGroupSet.contains(row.group)
                 let solo = anim.activeClip.soloGroupSet.contains(row.group)
 
-                Button {
-                    toggleArmed(row.group)
-                } label: {
+                Button { toggleArmed(row.group) } label: {
                     Circle()
                         .fill(armed ? Color.red : Color.white.opacity(0.16))
-                        .frame(width: 8, height: 8)
+                        .frame(width: 7.5, height: 7.5)
                         .padding(3)
                 }
                 .buttonStyle(.plain)
                 .help("Arm \(row.title) for recording")
 
-                Button {
-                    toggleMute(row.group)
-                } label: {
+                Button { toggleMute(row.group) } label: {
                     Text("M")
                         .font(.system(size: 8.5, weight: .bold, design: .monospaced))
                         .frame(width: 15, height: 15)
@@ -857,9 +1145,7 @@ public struct AnimationTimelineView: View {
                 .buttonStyle(.plain)
                 .help("Mute \(row.title)")
 
-                Button {
-                    toggleSolo(row.group)
-                } label: {
+                Button { toggleSolo(row.group) } label: {
                     Text("S")
                         .font(.system(size: 8.5, weight: .bold, design: .monospaced))
                         .frame(width: 15, height: 15)
@@ -870,8 +1156,7 @@ public struct AnimationTimelineView: View {
                 .buttonStyle(.plain)
                 .help("Solo \(row.title)")
             } else {
-                // Indented Sub-Track Row (Main IK control or individual bone fine-tune)
-                Spacer().frame(width: 16)
+                Spacer().frame(width: 14)
                 if row.isPrimary {
                     Image(systemName: "star.fill")
                         .font(.system(size: 8))
@@ -890,34 +1175,34 @@ public struct AnimationTimelineView: View {
 
                 Spacer(minLength: 2)
 
-                let hasKeyAtPlayhead = !anim.activeClip.keyframeIDs(inChannels: row.channelIDs, atTime: anim.playheadTime).isEmpty
                 Button {
                     if let sub = row.subTrack {
                         anim.selectedSubTrackID = sub.id
-                        if hasKeyAtPlayhead {
-                            let ids = anim.activeClip.keyframeIDs(inChannels: row.channelIDs, atTime: anim.playheadTime)
+                        let ids = anim.activeClip.keyframeIDs(inChannels: row.channelIDs, atTime: anim.playheadTime)
+                        if !ids.isEmpty {
                             anim.mutateActiveClip(recordUndo: true) { $0.deleteKeyframes(ids: ids) }
                         } else {
                             stampCurrentPose(forSubTrack: sub)
                         }
                     }
                 } label: {
-                    Image(systemName: hasKeyAtPlayhead ? "diamond.fill" : "diamond")
+                    Image(systemName: "diamond")
                         .font(.system(size: 9))
-                        .foregroundStyle(hasKeyAtPlayhead ? .yellow : .secondary.opacity(0.65))
+                        .foregroundStyle(.secondary.opacity(0.75))
                 }
                 .buttonStyle(.plain)
-                .help(hasKeyAtPlayhead ? "Remove keyframe at playhead" : "Insert keyframe at playhead")
+                .help("Toggle keyframe at playhead")
             }
         }
         .padding(.horizontal, 8)
+        .frame(height: rowHeight)
         .background(
             row.isGroupHeader
-                ? Color.white.opacity(0.04)
-                : (isSelectedSub ? Color.cyan.opacity(0.14) : Color.clear)
+                ? Color.white.opacity(0.045)
+                : (isSelectedSub ? Color.cyan.opacity(0.14) : (rowIndex % 2 == 1 ? Color.white.opacity(0.015) : Color.clear))
         )
         .overlay(alignment: .bottom) {
-            Rectangle().fill(Color.white.opacity(0.05)).frame(height: 0.5)
+            Rectangle().fill(Color.white.opacity(0.06)).frame(height: 0.5)
         }
         .contentShape(Rectangle())
         .onTapGesture {
@@ -938,241 +1223,7 @@ public struct AnimationTimelineView: View {
         }
     }
 
-    // MARK: - 4B. Right High-DPI Interactive Dope Sheet Pane
-
-    private var dopeSheetPane: some View {
-        let rows = visibleRows
-        let contentHeight = max(120, CGFloat(rows.count) * rowHeight)
-
-        return GeometryReader { geo in
-            let viewW = max(200, geo.size.width)
-            let maxScroll = max(0, CGFloat(anim.activeClip.duration + 1.5) * pixelsPerSecond - viewW + 40)
-            let timeToX: (Double) -> CGFloat = { t in
-                CGFloat(t) * pixelsPerSecond - scrollOffsetX
-            }
-            let xToTime: (CGFloat) -> Double = { x in
-                max(0.0, Double((x + scrollOffsetX) / max(10, pixelsPerSecond)))
-            }
-
-            VStack(spacing: 0) {
-                // Scrubbable Time Ruler
-                ZStack(alignment: .leading) {
-                    Canvas { ctx, size in
-                        ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(Color.black.opacity(0.38)))
-                        let dur = anim.activeClip.duration
-                        // Clip duration highlight
-                        let endX = timeToX(dur)
-                        if endX < size.width {
-                            ctx.fill(
-                                Path(CGRect(x: max(0, endX), y: 0, width: max(0, size.width - max(0, endX)), height: size.height)),
-                                with: .color(Color.black.opacity(0.35))
-                            )
-                        }
-
-                        // Major & minor ticks
-                        let stepSec: Double = pixelsPerSecond >= 140 ? 0.25 : (pixelsPerSecond >= 80 ? 0.5 : 1.0)
-                        let maxSec = dur + 2.0
-                        var t = 0.0
-                        while t <= maxSec {
-                            let x = timeToX(t)
-                            if x >= -20 && x <= size.width + 20 {
-                                let isWhole = abs(t - t.rounded()) < 1e-4
-                                var tick = Path()
-                                tick.move(to: CGPoint(x: x, y: isWhole ? 6 : 14))
-                                tick.addLine(to: CGPoint(x: x, y: size.height))
-                                ctx.stroke(tick, with: .color(.white.opacity(isWhole ? 0.35 : 0.16)), lineWidth: 1)
-                                if isWhole || stepSec <= 0.5 {
-                                    let label = isWhole ? String(format: "%.0fs", t) : String(format: "%.1f", t)
-                                    ctx.draw(
-                                        Text(label)
-                                            .font(.system(size: 9, design: .monospaced))
-                                            .foregroundStyle(.white.opacity(isWhole ? 0.72 : 0.42)),
-                                        at: CGPoint(x: x + 11, y: 8)
-                                    )
-                                }
-                            }
-                            t += stepSec
-                        }
-
-                        // Playhead cap
-                        let phX = timeToX(anim.playheadTime)
-                        var cap = Path()
-                        cap.move(to: CGPoint(x: phX - 6, y: 2))
-                        cap.addLine(to: CGPoint(x: phX + 6, y: 2))
-                        cap.addLine(to: CGPoint(x: phX + 6, y: 12))
-                        cap.addLine(to: CGPoint(x: phX, y: size.height))
-                        cap.addLine(to: CGPoint(x: phX - 6, y: 12))
-                        cap.closeSubpath()
-                        ctx.fill(cap, with: .color(anim.isRecording ? .red : .cyan))
-                    }
-                    .frame(height: rulerHeight)
-                    .gesture(
-                        DragGesture(minimumDistance: 0)
-                            .onChanged { val in
-                                anim.isPlaying = false
-                                anim.sourceMode = .timeline
-                                anim.playheadTime = max(0.0, min(anim.activeClip.duration, xToTime(val.location.x)))
-                            }
-                    )
-                }
-
-                Divider().overlay(Color.white.opacity(0.08))
-
-                // Dope Sheet Lanes Canvas
-                ScrollView(.vertical, showsIndicators: true) {
-                    ZStack(alignment: .topLeading) {
-                        Canvas { ctx, size in
-                            let dur = anim.activeClip.duration
-                            let endX = timeToX(dur)
-                            if endX < size.width {
-                                ctx.fill(
-                                    Path(CGRect(x: max(0, endX), y: 0, width: max(0, size.width - max(0, endX)), height: size.height)),
-                                    with: .color(Color.black.opacity(0.28))
-                                )
-                            }
-
-                            // Vertical second gridlines
-                            let maxSec = Int(ceil(dur)) + 2
-                            for s in 0...maxSec {
-                                let x = timeToX(Double(s))
-                                if x < 0 || x > size.width { continue }
-                                var p = Path()
-                                p.move(to: CGPoint(x: x, y: 0))
-                                p.addLine(to: CGPoint(x: x, y: size.height))
-                                ctx.stroke(p, with: .color(.white.opacity(0.05)), lineWidth: 1)
-                            }
-
-                            // Row lanes & keyframe glyphs
-                            for (rowIdx, row) in rows.enumerated() {
-                                let yTop = CGFloat(rowIdx) * rowHeight
-                                let yMid = yTop + rowHeight * 0.5
-                                let groupColor = Color(hexString: row.group.accentHex)
-
-                                if row.isGroupHeader {
-                                    ctx.fill(
-                                        Path(CGRect(x: 0, y: yTop, width: size.width, height: rowHeight)),
-                                        with: .color(.white.opacity(0.035))
-                                    )
-                                } else if anim.selectedSubTrackID == row.subTrack?.id {
-                                    ctx.fill(
-                                        Path(CGRect(x: 0, y: yTop, width: size.width, height: rowHeight)),
-                                        with: .color(.cyan.opacity(0.08))
-                                    )
-                                }
-
-                                var sep = Path()
-                                sep.move(to: CGPoint(x: 0, y: yTop + rowHeight))
-                                sep.addLine(to: CGPoint(x: size.width, y: yTop + rowHeight))
-                                ctx.stroke(sep, with: .color(.white.opacity(0.05)), lineWidth: 0.5)
-
-                                let summaryTimes = anim.activeClip.summaryTimestamps(forChannels: row.channelIDs)
-                                for t in summaryTimes {
-                                    let x = timeToX(t)
-                                    if x < -14 || x > size.width + 14 { continue }
-                                    let idsHere = anim.activeClip.keyframeIDs(inChannels: row.channelIDs, atTime: t)
-                                    let isSel = !idsHere.isDisjoint(with: anim.selectedKeyframeIDs)
-
-                                    if row.isGroupHeader {
-                                        // Collapsed Summary Diamond
-                                        drawDiamond(ctx: &ctx, center: CGPoint(x: x, y: yMid), radius: isSel ? 5.8 : 4.6, fill: isSel ? .yellow : groupColor.opacity(0.85), hollow: !isSel && anim.expandedGroups.contains(row.group))
-                                    } else {
-                                        let repEasing = representativeEasing(channels: row.channelIDs, atTime: t)
-                                        drawKeyframeGlyph(
-                                            ctx: &ctx,
-                                            center: CGPoint(x: x, y: yMid),
-                                            easing: repEasing,
-                                            color: isSel ? .yellow : groupColor,
-                                            selected: isSel
-                                        )
-                                        // Compact pill label for discrete viseme / palm flip keys
-                                        if let badge = discreteBadgeLabel(channels: row.channelIDs, atTime: t) {
-                                            ctx.draw(
-                                                Text(badge)
-                                                    .font(.system(size: 8, weight: .bold, design: .monospaced))
-                                                    .foregroundStyle(.white.opacity(0.85)),
-                                                at: CGPoint(x: x + 15, y: yMid)
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Selection Time-Stretch Brackets when >= 2 distinct timestamps selected
-                            if let selSpan = selectedTimeSpan(), selSpan.maxT - selSpan.minT > 0.04 {
-                                let xL = timeToX(selSpan.minT) - 9
-                                let xR = timeToX(selSpan.maxT) + 9
-                                for bx in [xL, xR] {
-                                    var bp = Path()
-                                    bp.move(to: CGPoint(x: bx, y: 4))
-                                    bp.addLine(to: CGPoint(x: bx, y: size.height - 4))
-                                    ctx.stroke(bp, with: .color(.yellow.opacity(0.55)), style: StrokeStyle(lineWidth: 2, dash: [4, 3]))
-                                }
-                            }
-
-                            // Marquee Selection Box
-                            if let mRect = marqueeRect {
-                                ctx.fill(Path(mRect), with: .color(.cyan.opacity(0.14)))
-                                ctx.stroke(Path(mRect), with: .color(.cyan.opacity(0.85)), lineWidth: 1)
-                            }
-
-                            // Playhead vertical line
-                            let phX = timeToX(anim.playheadTime)
-                            var ph = Path()
-                            ph.move(to: CGPoint(x: phX, y: 0))
-                            ph.addLine(to: CGPoint(x: phX, y: size.height))
-                            ctx.stroke(ph, with: .color(anim.isRecording ? .red : .cyan), lineWidth: 1.5)
-                        }
-                        .frame(width: viewW, height: contentHeight)
-                        .gesture(
-                            DragGesture(minimumDistance: 0)
-                                .onChanged { val in
-                                    handleDopeSheetDragChanged(
-                                        val: val,
-                                        rows: rows,
-                                        timeToX: timeToX,
-                                        xToTime: xToTime
-                                    )
-                                }
-                                .onEnded { val in
-                                    handleDopeSheetDragEnded(
-                                        val: val,
-                                        rows: rows,
-                                        timeToX: timeToX,
-                                        xToTime: xToTime
-                                    )
-                                }
-                        )
-                        .contextMenu {
-                            dopeSheetContextMenu
-                        }
-
-                        if !dragHudLabel.isEmpty {
-                            Text(dragHudLabel)
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                .foregroundStyle(.black)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.yellow.opacity(0.95))
-                                .clipShape(RoundedRectangle(cornerRadius: 4))
-                                .padding(6)
-                                .allowsHitTesting(false)
-                        }
-                    }
-                }
-
-                // Bottom Horizontal Scrollbar
-                if maxScroll > 2 {
-                    HStack(spacing: 6) {
-                        Slider(value: $scrollOffsetX, in: 0...maxScroll)
-                            .controlSize(.mini)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 2)
-                    .background(Color.black.opacity(0.32))
-                }
-            }
-        }
-    }
+    // MARK: - Context Menu & Drawing Helpers
 
     @ViewBuilder
     private var dopeSheetContextMenu: some View {
@@ -1194,11 +1245,10 @@ public struct AnimationTimelineView: View {
         .disabled(!hasSel)
 
         Button {
-            let newIDs = anim.activeClip.duplicateKeyframes(ids: anim.selectedKeyframeIDs, deltaTime: 0.25)
             anim.mutateActiveClip(recordUndo: true) { clip in
-                _ = clip.duplicateKeyframes(ids: anim.selectedKeyframeIDs, deltaTime: 0.25)
+                let newIDs = clip.duplicateKeyframes(ids: anim.selectedKeyframeIDs, deltaTime: 0.25)
+                anim.selectedKeyframeIDs = newIDs
             }
-            _ = newIDs
         } label: {
             Label("Duplicate Selected (+0.25s)", systemImage: "doc.on.doc")
         }
@@ -1207,16 +1257,12 @@ public struct AnimationTimelineView: View {
         Divider()
 
         Button(role: .destructive) {
-            let ids = anim.selectedKeyframeIDs
-            anim.mutateActiveClip(recordUndo: true) { $0.deleteKeyframes(ids: ids) }
-            anim.selectedKeyframeIDs.removeAll()
+            anim.deleteSelectedKeyframes()
         } label: {
-            Label("Delete Selected Keyframes", systemImage: "trash")
+            Label("Delete Selected Keyframes (⌫)", systemImage: "trash")
         }
         .disabled(!hasSel)
     }
-
-    // MARK: - Dope Sheet Drawing & Hit-Testing Helpers
 
     private func drawDiamond(ctx: inout GraphicsContext, center: CGPoint, radius r: CGFloat, fill: Color, hollow: Bool) {
         var p = Path()
@@ -1272,34 +1318,28 @@ public struct AnimationTimelineView: View {
         }
     }
 
-    private func representativeEasing(channels: [String], atTime t: Double) -> EasingPreset {
-        let tol = anim.activeClip.frameStep * 0.48
+    private func representativeEasing(clip: AnimationClip, channels: [String], atTime t: Double) -> EasingPreset {
+        let tol = clip.frameStep * 0.48
         for ch in channels {
-            if let k = anim.activeClip.scalarTracks[ch]?.first(where: { abs($0.time - t) <= tol }) {
-                return k.easing
-            }
+            if let k = clip.scalarTracks[ch]?.first(where: { abs($0.time - t) <= tol }) { return k.easing }
         }
         for ch in channels {
-            if anim.activeClip.discreteTracks[ch]?.contains(where: { abs($0.time - t) <= tol }) == true {
-                return .hold
-            }
+            if clip.discreteTracks[ch]?.contains(where: { abs($0.time - t) <= tol }) == true { return .hold }
         }
         return .easeInOut
     }
 
-    private func discreteBadgeLabel(channels: [String], atTime t: Double) -> String? {
-        let tol = anim.activeClip.frameStep * 0.48
+    private func discreteBadgeLabel(clip: AnimationClip, channels: [String], atTime t: Double) -> String? {
+        let tol = clip.frameStep * 0.48
         for ch in channels {
-            if let k = anim.activeClip.discreteTracks[ch]?.first(where: { abs($0.time - t) <= tol }) {
-                if ch == AnimationTrackRegistry.Ch.viseme {
-                    if let v = MouthViseme(rawValue: k.value) {
-                        switch v {
-                        case .neutral: return "M"
-                        case .ah: return "Ah"
-                        case .oh: return "Oh"
-                        case .smile: return "Ee"
-                        case .wideOpen: return "AA"
-                        }
+            if let k = clip.discreteTracks[ch]?.first(where: { abs($0.time - t) <= tol }) {
+                if ch == AnimationTrackRegistry.Ch.viseme, let v = MouthViseme(rawValue: k.value) {
+                    switch v {
+                    case .neutral: return "M"
+                    case .ah: return "Ah"
+                    case .oh: return "Oh"
+                    case .smile: return "Ee"
+                    case .wideOpen: return "AA"
                     }
                 } else if ch == AnimationTrackRegistry.Ch.armLPalmFlip || ch == AnimationTrackRegistry.Ch.armRPalmFlip {
                     return k.value == "back" ? "Back" : "Palm"
@@ -1327,6 +1367,8 @@ public struct AnimationTimelineView: View {
         return (lo, hi)
     }
 
+    // MARK: - Dope Sheet Pointer Manipulation
+
     private func handleDopeSheetDragChanged(
         val: DragGesture.Value,
         rows: [TimelineRowItem],
@@ -1337,7 +1379,6 @@ public struct AnimationTimelineView: View {
         let shiftHeld = NSEvent.modifierFlags.contains(.shift)
 
         if dragMode == .none {
-            // Check 1: Time-stretch brackets if >= 2 timestamps selected
             if let span = selectedTimeSpan(), span.maxT - span.minT > 0.04 {
                 let xL = timeToX(span.minT) - 9
                 let xR = timeToX(span.maxT) + 9
@@ -1362,7 +1403,6 @@ public struct AnimationTimelineView: View {
                 }
             }
 
-            // Check 2: Hit a keyframe / summary diamond
             let rowIdx = Int(val.startLocation.y / rowHeight)
             if rowIdx >= 0 && rowIdx < rows.count {
                 let row = rows[rowIdx]
@@ -1383,13 +1423,10 @@ public struct AnimationTimelineView: View {
                     keyDragStartSnapshot = anim.activeClip
                     keyDragAnchorX = val.startLocation.x
                     keyDragIDs = anim.selectedKeyframeIDs
-                    keyDragDuplicateDone = false
                     anim.pushUndoSnapshot(anim.activeClip)
                     return
                 }
             }
-
-            // Check 3: Empty space -> Marquee Box Select
             dragMode = .marquee
         }
 
@@ -1425,11 +1462,9 @@ public struct AnimationTimelineView: View {
         case .marquee:
             let x0 = min(val.startLocation.x, val.location.x)
             let y0 = min(val.startLocation.y, val.location.y)
-            let w = abs(val.location.x - val.startLocation.x)
-            let h = abs(val.location.y - val.startLocation.y)
-            marqueeRect = CGRect(x: x0, y: y0, width: w, height: h)
+            marqueeRect = CGRect(x: x0, y: y0, width: abs(val.location.x - val.startLocation.x), height: abs(val.location.y - val.startLocation.y))
 
-        case .scrubPlayhead, .none:
+        case .none:
             break
         }
     }
@@ -1461,7 +1496,6 @@ public struct AnimationTimelineView: View {
                 }
                 anim.selectedKeyframeIDs = found
             } else {
-                // Pure click on empty space: clear selection & jump playhead
                 anim.selectedKeyframeIDs.removeAll()
                 anim.isPlaying = false
                 anim.sourceMode = .timeline
@@ -1474,7 +1508,82 @@ public struct AnimationTimelineView: View {
         dragHudLabel = ""
     }
 
-    // MARK: - Actions (Recording, Arm/Mute/Solo, Key Stamping)
+    // MARK: - Native macOS Keyboard Shortcuts (Arrows, Shift+Arrows, Cmd+Arrows, Delete/Backspace, Space, K)
+
+    private func installKeyboardMonitor() {
+        removeKeyboardMonitor()
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak anim] event in
+            guard let anim, anim.isTimelineDrawerOpen else { return event }
+            // Never hijack keystrokes while typing inside a TextField / NSTextView or when modal sheets are open
+            if NSApp.keyWindow?.firstResponder is NSTextView { return event }
+            if puppet.showPSDImporter || puppet.showSheetImporter || puppet.showNewPuppetModal { return event }
+
+            let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
+            switch event.keyCode {
+            case 51, 117: // Backspace / Forward Delete -> Delete selected keyframes
+                if !anim.selectedKeyframeIDs.isEmpty {
+                    let count = anim.selectedKeyframeIDs.count
+                    anim.deleteSelectedKeyframes()
+                    flashStatus("Deleted \(count) key(s)")
+                    return nil
+                }
+            case 123: // Left Arrow
+                if mods.contains(.command) {
+                    anim.jumpToStart()
+                } else if mods.contains(.shift) {
+                    anim.jumpToAdjacentKeyframe(forward: false)
+                } else {
+                    anim.stepFrame(delta: -1)
+                }
+                return nil
+            case 124: // Right Arrow
+                if mods.contains(.command) {
+                    anim.jumpToEnd()
+                } else if mods.contains(.shift) {
+                    anim.jumpToAdjacentKeyframe(forward: true)
+                } else {
+                    anim.stepFrame(delta: 1)
+                }
+                return nil
+            case 49: // Space -> Play / Pause
+                if mods.isEmpty {
+                    togglePlayPause()
+                    return nil
+                }
+            case 40: // K -> Insert Keyframe
+                if mods.isEmpty {
+                    stampCurrentPoseForSelectedTrack()
+                    return nil
+                }
+            default:
+                break
+            }
+            return event
+        }
+    }
+
+    private func removeKeyboardMonitor() {
+        if let mon = keyMonitor {
+            NSEvent.removeMonitor(mon)
+            keyMonitor = nil
+        }
+    }
+
+    // MARK: - Actions
+
+    private func togglePlayPause() {
+        if anim.isRecording {
+            _ = anim.stopRecordingAndSimplify()
+        } else {
+            if anim.sourceMode == .live {
+                anim.sourceMode = .timeline
+            }
+            if anim.playheadTime >= anim.activeClip.duration - 0.02 {
+                anim.playheadTime = anim.activeClip.loopIn ?? 0.0
+            }
+            anim.isPlaying.toggle()
+        }
+    }
 
     private func startRecordingNow(overdub: Bool) {
         if !tracker.isRunning {
