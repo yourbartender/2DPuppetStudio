@@ -139,7 +139,18 @@ npm run package:releases
 * **Skeleton-Anchored L/R Identity**: Matches single-hand detections to live pose wrists so half-body framing never swaps left and right hands.
 * **Local-Axis Palm Flip & Back-of-Hand Slots**: Detects palm vs. back-of-hand orientation. When `Dynamic Palm Flip` is active, swaps in `L Hand (Back)` / `R Hand (Back)` (`Kämmenselkä`) if provided, or flips cleanly along the local finger axis without twisting pointing direction.
 
-### 6. Multi-Mode Stage, Reference Media & Video Output (NDI / OBS)
+### 6. Animation Timeline, Keyframing & Bezier Curves (macOS Native)
+* **Collapsible Bottom Timeline Drawer (`⌘T`)**: Available in **2D Puppet Studio** and **Full Stage Preview** (hidden automatically in Clean Feed) with a single compact zero-shift transport bar (`LIVE TRACKING` / `REC` / `TIMELINE EDIT` / `OVERDUB` indicators) and a `Rig Setup | Animate` stage toggle.
+* **3-Tier Collapsible Limb Hierarchy**: Organizes tracks under 6 collapsible groups (**Body & Root**, **Head & Face**, **Left Arm**, **Right Arm**, **Left Leg**, **Right Leg**) locked 1:1 with Dope Sheet lanes in one unified scroll view. Collapsed parent rows show unified **Summary Diamonds** (move, `Option+Drag` duplicate, marquee box-select, or time-stretch an entire limb together); expanding reveals the primary IK control (e.g., `★ L Hand IK`) plus individual sub-parts (`L Upper Arm`, `L Forearm`, `L Hand`) for surgical on-stage FK fine-tuning.
+* **Smart Recording, Tracking Glitch Scrubbing & Keyframe Simplification**:
+  * Record live camera or reference-video tracking (with **`3s`** countdown or multi-pass **Overdub** on armed limbs).
+  * Automatic 4-stage reduction scrubs 1–5 frame webcam tracking spikes/glitches, prunes untouched limbs to `0` keyframes, protects crisp blink peaks, debounces viseme flickers, and fits synchronized 2D/1D cubic curves—adjustable non-destructively via the **`Simplify`** popover (`Minimal` / `Balanced` / `Detailed` / `Raw 30fps`, tolerance slider, and one-click **De-Glitch**).
+* **Animation Curves (Ease In / Out) & Keyboard Navigation**:
+  * One-click easing presets (`Linear`, `Ease In-Out` with zero-overshoot monotonic Hermite tangents, `Ease In`, `Ease Out`, `Hold`) plus a visual **Cubic Bézier Curve Editor** with draggable tangent handles.
+  * Native shortcuts: `Space` (Play/Pause), `←`/`→` (±1 frame), `Shift+←`/`→` (prev/next keyframe), `⌘←`/`⌘→` (start/end), `Backspace`/`Delete` (delete selected keys), `K` (insert keyframe).
+  * Per-clip playback options for **Idle Motion**, **Auto-Blink**, **Onion Skinning**, and standalone **`.puppetanim.json`** import/export (clips also save inside `.puppet.json`).
+
+### 7. Multi-Mode Stage, Reference Media & Video Output (NDI / OBS)
 * **4 Workspace Modes**:
   * **Split: Camera + Puppet**: Side-by-side tracking preview, puppet stage, and telemetry/OSC controls.
   * **2D Puppet Studio**: Main stage, mini-camera bar, and full 2-tab Rigging & Proportions Inspector.
@@ -154,7 +165,7 @@ npm run package:releases
 * **Live Camera, Video File & Still Photo Input**:
   * Switch between **Camera**, **Video** (`.mp4`/`.mov`/`.webm` with Play/Pause), and **Photo** (`.png`/`.jpg`) directly in the preview bar to tune character rigs hands-free.
 
-### 7. Sub-Millisecond UDP OSC Broadcasting
+### 8. Sub-Millisecond UDP OSC Broadcasting
 * Streams normalized or aspect-centered coordinates, gesture classifications, and facial blendshapes over UDP (`127.0.0.1:9000`) to **TouchDesigner**, **Max/MSP**, **Ableton Live**, **Resolume**, **VCV Rack**, and **Vuo**.
 * Standard address namespaces: `/hand/L/...`, `/hand/R/...`, `/pose/...`, `/face/...`, `/face/blendshape/...`.
 
@@ -217,5 +228,6 @@ If your webcam preview freezes or displays a black frame on macOS:
 
 * [x] **Character-Only NDI Video Output (macOS Native & Windows/Linux/macOS Electron)**: Live `1280×720` straight-alpha `BGRA` and Chroma/White NDI streaming into OBS Studio, TouchDesigner, and Resolume.
 * [x] **Cross-Platform Windows / Linux / macOS Electron Port**: Full 2D Puppet Studio parity (stage, PSD import, sheet slicer, pin rigging, 2-bone IK, MediaPipe 52 blendshapes, NDI alpha output, `.puppet.json` compatibility, and `package:win` / `package:mac` / `package:linux` scripts).
-* [ ] **Syphon GPU Texture Output (macOS)**.
-* [ ] **Animation Recording & Timeline**: Direct video export to MP4 / ProRes (with alpha channel) and in-app keyframe timeline.
+* [x] **In-App Animation Timeline & Keyframe Curves (macOS Native)**: Live/Overdub recording, collapsible main limbs + sub-part fine-tuning, tracking glitch scrubber & Bézier keyframe simplification, interactive Curve Editor, and `.puppetanim.json` export.
+* [ ] **Animation Timeline Parity (Electron / Windows PC)** & **Direct Video Export** (MP4 / ProRes 4444 with alpha channel).
+* [ ] **Syphon GPU Texture Output (macOS)** & **Optional Audio Reference Track / Hand Gesture Sprites**.

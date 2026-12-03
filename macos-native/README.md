@@ -66,7 +66,13 @@ open "macos-native/build/Puppet Studio.app"
 * **Outlier & False-Positive Rejection**: Hand candidate gating requires $\ge 11$ confident joints ($\ge 0.34$ average confidence) and enforces $\le 0.78$ distance from shoulders, plus smooth hold-and-glide recovery when tracking temporarily drops.
 * **Local-Axis Palm Flip & Back-of-Hand Swap**: Detects palm facing camera vs. back-of-hand orientation, swaps in `L/R Hand (Back)` (`Kämmenselkä`) if present, or flips along the local finger axis without twisting pointing direction.
 
-### 6. Character-Only NDI Video Output & Input Sources
+### 6. Animation Timeline, Recording & Bezier Curves (`⌘T`)
+* **Single-Bar Collapsible Timeline Drawer**: Docked in **2D Puppet Studio** and **Full Stage Preview** (hidden in Clean Feed) with fixed-width mode badges (`LIVE TRACKING`, `REC`, `TIMELINE EDIT`, `OVERDUB`) and a `Rig Setup | Animate` stage toggle.
+* **3-Tier Collapsible Limb Tree + Pixel-Locked Dope Sheet**: 6 main groups (**Body & Root**, **Head & Face**, **Left Arm**, **Right Arm**, **Left Leg**, **Right Leg**) share one unified vertical scroll view with Dope Sheet lanes. Collapsed limbs display unified **Summary Diamonds**; expanding reveals the main IK control (`★ L/R Hand IK`, `★ L/R Foot IK`) and individual bone sub-tracks (`Upper Arm`, `Forearm`, `Hand`, `Thigh`, `Shin`, `Foot`) for additive FK fine-tuning directly on stage.
+* **Glitch-Scrubbing Keyframe Simplification**: 4-stage post-record pipeline filters 1–5 frame webcam tracking jumps, prunes resting limbs to `0` keys, locks blink peaks, debounces viseme flickers, and fits smooth 2D/1D cubic curves—tunable live inside the **`Simplify`** popover (`Minimal` / `Balanced` / `Detailed` / `Raw 30fps`, tolerance slider, `De-Glitch`).
+* **Cubic Bezier Curve Editor & Shortcuts**: One-click easing (`Linear`, `Ease In-Out`, `Ease In`, `Ease Out`, `Hold`), interactive Bézier tangent handles, smooth 60fps isolated-clock playback, optional playback Idle Motion / Auto-Blink / Onion Skinning, `.puppetanim.json` import/export, and native shortcuts (`Space`, `←`/`→`, `Shift+←`/`→`, `⌘←`/`⌘→`, `Backspace`/`Delete`, `K`).
+
+### 7. Character-Only NDI Video Output & Input Sources
 * **Live Camera, Video File & Still Photo Inputs**: Switch directly between **Camera**, **Video** (`.mp4`/`.mov`), and **Photo** (`.png`/`.jpg`) reference inputs.
 * **Direct NDI Streaming (`NDI Out`)**:
   * Streams `1280×720` live character-only video to **OBS Studio**, **TouchDesigner**, **Resolume**, or **NDI Video Monitor**.
@@ -74,7 +80,7 @@ open "macos-native/build/Puppet Studio.app"
   * Dynamically loads `/usr/local/lib/libndi.dylib` (NDI Runtime / NDI Tools) at runtime with zero compile-time SDK dependency.
 * **4 Workspace Modes**: `Split: Camera + Puppet`, `2D Puppet Studio`, `Full Stage Preview` (with Clean Feed & collapsible Camera PiP), and `Camera & OSC`.
 
-### 7. Low-Latency UDP OSC Broadcasting
+### 8. Low-Latency UDP OSC Broadcasting
 * Broadcasts bundled, per-landmark, or axis-grouped float coordinates over UDP (`127.0.0.1:9000` default, up to `120 Hz`) using `/hand/L/...`, `/hand/R/...`, `/pose/...`, and `/face/...`.
 
 ---
@@ -91,7 +97,10 @@ macos-native/
 └── Sources/HandOSCNative/
     ├── HandOSCNativeApp.swift       # App entry point, lifecycle & AppKit window persistence overrides
     ├── Models/
-    │   ├── PuppetModel.swift        # Rig state, pins, layer stack, presets, undo/redo & .puppet.json I/O
+    │   ├── AnimationModel.swift     # Canonical PuppetPose, AnimationClip, cubic Bezier curves & 60fps clock
+    │   ├── KeyframeSimplifier.swift # 4-stage mocap keyframe reduction & tracking-glitch scrubber
+    │   ├── PoseExtractor.swift      # Resolution-independent TrackedFrame -> PuppetPose extractor
+    │   ├── PuppetModel.swift        # Rig state, pins, layer stack, cached PNG Base64 autosave & .puppet.json I/O
     │   ├── PSDImporter.swift        # Zero-dependency PSD parser, auto-matcher & 1:1 joint calibration
     │   └── TrackerSettings.swift    # Landmark models, calibration baseline & OSC preferences
     ├── OSC/
@@ -103,9 +112,11 @@ macos-native/
     │   ├── GestureClassifier.swift  # Face/wink measurements, 2.5D head pose, gestures & palm sign
     │   └── OneEuroFilter.swift      # 1 Euro filter for landmark jitter reduction
     └── UI/
-        ├── ContentView.swift        # Main container, workspace modes, NDI header controls & OSC UI
-        ├── CameraPreviewView.swift  # Hardware-accelerated camera preview with skeleton overlays
-        └── PuppetStudioView.swift   # Unified stage layout, Free Transform, 2-bone IK & pin editor
+        ├── AnimationCurveEditorView.swift # Interactive SwiftUI Canvas Cubic Bezier Graph Editor
+        ├── AnimationTimelineView.swift    # Collapsible limb tree, unified Dope Sheet, transport & shortcuts
+        ├── ContentView.swift              # Main container, workspace modes, NDI header controls & OSC UI
+        ├── CameraPreviewView.swift        # Hardware-accelerated camera preview with skeleton overlays
+        └── PuppetStudioView.swift         # Unified stage layout, IK handles, Free Transform, 2-bone IK & pin editor
 ```
 
 ---
@@ -130,5 +141,7 @@ If your webcam preview fails to start or hangs on launch:
 
 * [x] **Character-Only NDI Video Output (Alpha BGRA & Chroma)** via runtime `libndi.dylib` detection (`Output/NDISenderService.swift`).
 * [x] **Cross-Platform Windows / Linux / macOS Electron Port** (`electron/` + `src/`) sharing the same `.puppet.json` rig format.
+* [x] **In-App Animation Timeline & Keyframe Curves** (`AnimationModel.swift`, `KeyframeSimplifier.swift`, `AnimationTimelineView.swift`, `AnimationCurveEditorView.swift`).
+* [ ] **Direct Video Export**: Render timeline clips directly to `.mp4` / ProRes 4444 (with alpha channel).
 * [ ] **Syphon GPU Texture Output (macOS)** alongside NDI.
-* [ ] **Animation Timeline & Recording**: Direct-to-disk video capture (`.mp4` / ProRes with alpha) and keyframe timeline recording.
+* [ ] **Audio Reference Track & Hand Gesture Sprites** on the timeline.
