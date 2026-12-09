@@ -282,11 +282,11 @@ export function useHolisticTracker(
 
   const countdownTimerRef = useRef<number | null>(null);
   const startCountdownCalibration = useCallback(
-    (seconds = 3) => {
+    (seconds = 10) => {
       if (countdownTimerRef.current !== null) {
         window.clearInterval(countdownTimerRef.current);
       }
-      let remaining = seconds;
+      let remaining = Math.max(5, seconds);
       setCountdownSeconds(remaining);
       countdownTimerRef.current = window.setInterval(() => {
         remaining -= 1;
@@ -902,7 +902,8 @@ export function useHolisticTracker(
             0.02,
             Math.hypot((midMcp.x - wrist.x) * aspect, midMcp.y - wrist.y),
           );
-          const handDepthScale = clamp(palmLenIso / 0.115, 0.88, 1.18);
+          // Richer raw depth ratio (0.72..1.55); puppet renderer scales this by rig.handDepthScaleAmount
+          const handDepthScale = clamp(palmLenIso / 0.115, 0.72, 1.55);
 
           // Compute 5 finger curls 0..1 (0 = extended, 1 = curled into palm)
           const fingerTips = [4, 8, 12, 16, 20];

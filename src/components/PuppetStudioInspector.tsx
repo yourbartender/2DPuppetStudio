@@ -1,4 +1,4 @@
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowUp,
   ArrowDown,
@@ -15,6 +15,10 @@ import {
   FlipVertical2,
   Sliders,
   Pin,
+  ZoomIn,
+  ZoomOut,
+  Maximize2,
+  X,
 } from "lucide-react";
 import {
   ALL_PUPPET_SLOTS,
@@ -43,16 +47,34 @@ export function PuppetStudioInspector({
 }: PuppetStudioInspectorProps) {
   const [tab, setTab] = useState<"rigging" | "proportions">("rigging");
   const [copyMenuOpen, setCopyMenuOpen] = useState(false);
+  const [pinEditorHeight, setPinEditorHeight] = useState(250);
+  const [pinZoom, setPinZoom] = useState(1.0);
+  const [pinModalOpen, setPinModalOpen] = useState(false);
+  const [modalPinZoom, setModalPinZoom] = useState(1.0);
   const partFileInputRef = useRef<HTMLInputElement | null>(null);
   const rigFileInputRef = useRef<HTMLInputElement | null>(null);
-  const pinCanvasRef = useRef<HTMLDivElement | null>(null);
-  const draggingPinRef = useRef<string | null>(null);
 
   const { rig, selectedSlot, setSelectedSlot, selectedCategory, setSelectedCategory } = store;
   const selectedMeta = SLOT_META_BY_ID[selectedSlot];
   const selectedDataUrl = rig.partDataUrls[selectedSlot];
+  const selectedImg = store.images[selectedSlot];
   const selectedPins = rig.pinsBySlot[selectedSlot] ?? [];
   const isStageSlot = STAGE_LAYER_SLOTS.includes(selectedSlot);
+
+  useEffect(() => {
+    // Reset inline & modal pin zoom smoothly when switching body parts
+    setPinZoom(1.0);
+    setModalPinZoom(1.0);
+  }, [selectedSlot]);
+
+  useEffect(() => {
+    if (!pinModalOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setPinModalOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [pinModalOpen]);
 
   const categorySlots = PUPPET_SLOT_META.filter((m) => m.category === selectedCategory);
   const slotsWithImages = ALL_PUPPET_SLOTS.filter(
@@ -83,12 +105,20 @@ export function PuppetStudioInspector({
     }
   };
 
-  const updatePinFromPointer = (clientX: number, clientY: number, pinId: string) => {
-    const box = pinCanvasRef.current?.getBoundingClientRect();
-    if (!box || box.width <= 0 || box.height <= 0) return;
-    const u = (clientX - box.left) / box.width;
-    const v = (clientY - box.top) / box.height;
-    store.updatePin(selectedSlot, pinId, u, v, false);
+  const handleStartHeightResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const startY = e.clientY;
+    const startH = pinEditorHeight;
+    const onMove = (ev: PointerEvent) => {
+      setPinEditorHeight(Math.max(170, Math.min(560, Math.round(startH + (ev.clientY - startY)))));
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
   };
 
   return (
@@ -124,19 +154,20 @@ export function PuppetStudioInspector({
           <button
             type="button"
             onClick={onOpenNew}
-            className="inline-flex items-center gap-1 rounded-md bg-white/10 px-2 py-1 text-[11px] font-medium hover:bg-white/15"
+            className="inline-flex items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/15 px-2 py-1 text-[11px] font-semibold text-emerald-300 hover:bg-emerald-500/25"
             title="New Puppet (Ctrl/⌘N)"
           >
-            <FilePlus2 className="h-3 w-3 text-cyan-300" />
+            <FilePlus2 className="h-3 w-3" />
             New
           </button>
         </div>
 
+        {/* Semantic colors: Amber = PSD/Sheet imports | Emerald = File Load/Save */}
         <div className="grid grid-cols-4 gap-1.5 text-[11px]">
           <button
             type="button"
             onClick={onOpenPSD}
-            className="inline-flex items-center justify-center gap-1 rounded-md bg-cyan-500/15 px-2 py-1 font-medium text-cyan-300 hover:bg-cyan-500/25"
+            className="inline-flex items-center justify-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/15 px-2 py-1 font-medium text-amber-300 hover:bg-amber-500/25"
             title="Import multi-layer Photoshop (.PSD)"
           >
             <Layers className="h-3 w-3" />
@@ -145,7 +176,7 @@ export function PuppetStudioInspector({
           <button
             type="button"
             onClick={onOpenSheet}
-            className="inline-flex items-center justify-center gap-1 rounded-md bg-amber-500/15 px-2 py-1 font-medium text-amber-300 hover:bg-amber-500/25"
+            className="inline-flex items-center justify-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/15 px-2 py-1 font-medium text-amber-300 hover:bg-amber-500/25"
             title="Slice Paper Puppet Sheet"
           >
             <Scissors className="h-3 w-3" />
@@ -154,7 +185,7 @@ export function PuppetStudioInspector({
           <button
             type="button"
             onClick={() => rigFileInputRef.current?.click()}
-            className="inline-flex items-center justify-center gap-1 rounded-md bg-white/10 px-2 py-1 font-medium hover:bg-white/15"
+            className="inline-flex items-center justify-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/15 px-2 py-1 font-medium text-emerald-300 hover:bg-emerald-500/25"
             title="Open .puppet.json character package (compatible with macOS Native!)"
           >
             <FolderOpen className="h-3 w-3" />
@@ -163,7 +194,7 @@ export function PuppetStudioInspector({
           <button
             type="button"
             onClick={() => store.exportCharacterPackage(true)}
-            className="inline-flex items-center justify-center gap-1 rounded-md bg-emerald-500/20 px-2 py-1 font-medium text-emerald-300 hover:bg-emerald-500/30"
+            className="inline-flex items-center justify-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/20 px-2 py-1 font-semibold text-emerald-200 hover:bg-emerald-500/30"
             title="Save .puppet.json character package (Ctrl/⌘S)"
           >
             <Save className="h-3 w-3" />
@@ -313,7 +344,7 @@ export function PuppetStudioInspector({
               <div className="mb-1 flex items-center justify-between">
                 <span className="font-semibold text-foreground">{selectedMeta.title}</span>
                 {isStageSlot && (
-                  <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300">
+                  <span className="font-mono text-[10px] text-muted-foreground">
                     Layer #{rig.layerStack.indexOf(selectedSlot) + 1}
                   </span>
                 )}
@@ -324,7 +355,7 @@ export function PuppetStudioInspector({
                 <button
                   type="button"
                   onClick={() => partFileInputRef.current?.click()}
-                  className="inline-flex items-center gap-1 rounded-md bg-cyan-500/20 px-2.5 py-1 text-[11px] font-medium text-cyan-200 hover:bg-cyan-500/30"
+                  className="inline-flex items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-500/25"
                 >
                   <Upload className="h-3 w-3" />
                   Replace PNG…
@@ -377,99 +408,115 @@ export function PuppetStudioInspector({
                 )}
               </div>
 
-              {/* Interactive Pin Rigging Canvas */}
+              {/* Interactive Resizable & Zoomable Pin Rigging Canvas */}
               <div className="mt-3">
-                <div className="mb-1 flex items-center justify-between text-[10px] text-muted-foreground">
-                  <span>Drag pins to rig joints • Double-click pin to reset</span>
-                  <button
-                    type="button"
-                    onClick={store.resetAllPins}
-                    className="inline-flex items-center gap-0.5 text-cyan-300 hover:underline"
-                  >
-                    <RotateCcw className="h-2.5 w-2.5" />
-                    Reset Pins
-                  </button>
-                </div>
-
-                <div className="flex justify-center rounded-lg border border-white/10 bg-[repeating-conic-gradient(#232834_0%_25%,#181c26_0%_50%)] bg-[length:12px_12px] p-2">
-                  <div
-                    ref={pinCanvasRef}
-                    onPointerMove={(e) => {
-                      if (draggingPinRef.current) {
-                        updatePinFromPointer(e.clientX, e.clientY, draggingPinRef.current);
-                      }
-                    }}
-                    onPointerUp={() => {
-                      draggingPinRef.current = null;
-                    }}
-                    onPointerLeave={() => {
-                      draggingPinRef.current = null;
-                    }}
-                    className="relative h-44 w-44 select-none"
-                  >
-                    {selectedDataUrl ? (
-                      <img
-                        src={selectedDataUrl}
-                        alt={selectedMeta.title}
-                        draggable={false}
-                        className="h-full w-full object-contain pointer-events-none"
-                      />
-                    ) : (
-                      <div className="flex h-full w-full items-center justify-center text-[11px] text-muted-foreground">
-                        No graphic loaded
-                      </div>
-                    )}
-
-                    {/* Draggable Rig Pins */}
-                    {selectedPins.map((pin) => {
-                      const active = store.selectedPinId === pin.id;
-                      return (
-                        <div
-                          key={pin.id}
-                          onPointerDown={(e) => {
-                            e.stopPropagation();
-                            (e.target as HTMLElement).setPointerCapture(e.pointerId);
-                            draggingPinRef.current = pin.id;
-                            store.setSelectedPinId(pin.id);
-                          }}
-                          onDoubleClick={(e) => {
-                            e.stopPropagation();
-                            store.resetSinglePin(selectedSlot, pin.id);
-                          }}
-                          style={{
-                            left: `${pin.x * 100}%`,
-                            top: `${pin.y * 100}%`,
-                          }}
-                          title={`${pin.name} (${pin.trackedSourceLabel}) — Double-click to reset`}
-                          className={`absolute -translate-x-1/2 -translate-y-1/2 cursor-move rounded-full border-2 transition-transform ${
-                            active
-                              ? "z-20 h-4 w-4 scale-110 border-white bg-amber-400 shadow-lg"
-                              : "z-10 h-3.5 w-3.5 border-black bg-cyan-400 hover:scale-110"
-                          }`}
-                        />
-                      );
-                    })}
+                <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1 text-[10px] text-muted-foreground">
+                  <span>Drag pins • Scroll to zoom • Double-click reset</span>
+                  <div className="flex items-center gap-1">
+                    <div className="inline-flex items-center rounded border border-white/10 bg-black/40">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPinZoom((z) => Math.max(1.0, Number((z - 0.5).toFixed(2))))
+                        }
+                        className="px-1 py-0.5 text-slate-300 hover:text-white"
+                        title="Zoom Out Pin Editor"
+                      >
+                        <ZoomOut className="h-2.5 w-2.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPinZoom(1.0)}
+                        className="min-w-[34px] px-1 text-center font-mono text-[9.5px] text-cyan-200 hover:text-white"
+                        title="Reset Pin Zoom to 100%"
+                      >
+                        {Math.round(pinZoom * 100)}%
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPinZoom((z) => Math.min(4.0, Number((z + 0.5).toFixed(2))))
+                        }
+                        className="px-1 py-0.5 text-slate-300 hover:text-white"
+                        title="Zoom In Pin Editor"
+                      >
+                        <ZoomIn className="h-2.5 w-2.5" />
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setPinModalOpen(true)}
+                      className="inline-flex items-center gap-0.5 rounded border border-cyan-500/35 bg-cyan-500/15 px-1.5 py-0.5 text-[10px] font-medium text-cyan-200 hover:bg-cyan-500/25"
+                      title="Open large precision Pin Editor modal"
+                    >
+                      <Maximize2 className="h-2.5 w-2.5" />
+                      Expand
+                    </button>
+                    <button
+                      type="button"
+                      onClick={store.resetAllPins}
+                      className="inline-flex items-center gap-0.5 text-cyan-300 hover:underline"
+                      title="Reset all pins across character"
+                    >
+                      <RotateCcw className="h-2.5 w-2.5" />
+                      Reset
+                    </button>
                   </div>
                 </div>
 
-                {/* Selected Pin Legend */}
+                <InteractivePinCanvas
+                  slot={selectedSlot}
+                  title={selectedMeta.title}
+                  dataUrl={selectedDataUrl}
+                  naturalWidth={selectedImg?.naturalWidth ?? 1}
+                  naturalHeight={selectedImg?.naturalHeight ?? 1}
+                  pins={selectedPins}
+                  selectedPinId={store.selectedPinId}
+                  height={pinEditorHeight}
+                  zoom={pinZoom}
+                  onZoomChange={setPinZoom}
+                  onSelectPin={(id) => store.setSelectedPinId(id)}
+                  onStartDrag={() => store.updateRig((p) => ({ ...p }), true)}
+                  onUpdatePin={(pinId, u, v) => store.updatePin(selectedSlot, pinId, u, v, false)}
+                  onResetPin={(pinId) => store.resetSinglePin(selectedSlot, pinId)}
+                />
+
+                {/* Vertical Resize Handle for Pin Editor */}
+                <div
+                  onPointerDown={handleStartHeightResize}
+                  title="Drag up or down to resize Pin Editor height"
+                  className="mt-1 flex h-3 cursor-ns-resize items-center justify-center rounded hover:bg-white/10"
+                >
+                  <div className="h-1 w-10 rounded-full bg-white/25" />
+                </div>
+
+                {/* Selected Pin Legend + Fine Coordinate Readout */}
                 {selectedPins.length > 0 && (
-                  <div className="mt-1.5 flex flex-wrap gap-1">
-                    {selectedPins.map((pin) => (
-                      <button
-                        key={pin.id}
-                        type="button"
-                        onClick={() => store.setSelectedPinId(pin.id)}
-                        onDoubleClick={() => store.resetSinglePin(selectedSlot, pin.id)}
-                        className={`rounded px-1.5 py-0.5 text-[10px] ${
-                          store.selectedPinId === pin.id
-                            ? "bg-amber-400/25 text-amber-200"
-                            : "bg-white/5 text-muted-foreground hover:text-foreground"
-                        }`}
-                      >
-                        {pin.name}
-                      </button>
-                    ))}
+                  <div className="mt-1 flex flex-wrap items-center gap-1">
+                    {selectedPins.map((pin) => {
+                      const isSel = store.selectedPinId === pin.id;
+                      return (
+                        <button
+                          key={pin.id}
+                          type="button"
+                          onClick={() => store.setSelectedPinId(pin.id)}
+                          onDoubleClick={() => store.resetSinglePin(selectedSlot, pin.id)}
+                          title={`${pin.name} (${(pin.x * 100).toFixed(1)}%, ${(pin.y * 100).toFixed(1)}%) — Double-click to reset`}
+                          className={`rounded px-1.5 py-0.5 text-[10px] transition ${
+                            isSel
+                              ? "bg-amber-400/25 font-medium text-amber-200 ring-1 ring-amber-400/40"
+                              : "bg-white/5 text-muted-foreground hover:text-foreground"
+                          }`}
+                        >
+                          {pin.name}
+                          {isSel && (
+                            <span className="ml-1 font-mono text-[9px] opacity-80">
+                              {Math.round(pin.x * 100)}%,{Math.round(pin.y * 100)}%
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -583,6 +630,93 @@ export function PuppetStudioInspector({
                 />
               </div>
             </div>
+
+            {/* Global Layer Stack (Frontmost at Top -> Backmost at Bottom, across ALL body parts!) */}
+            <div className="rounded-xl border border-white/10 bg-black/25 p-2.5">
+              <div className="mb-1.5 flex items-center justify-between">
+                <span className="text-[10.5px] font-semibold uppercase tracking-wider text-cyan-300/90">
+                  Layer Order (Top = Front)
+                </span>
+                {isStageSlot && (
+                  <div className="flex items-center gap-1 text-[10px]">
+                    <button
+                      type="button"
+                      onClick={() => store.moveLayerToFront(selectedSlot)}
+                      className="rounded bg-white/8 px-1.5 py-0.5 text-slate-300 hover:bg-white/15"
+                      title="Move selected layer to very front (#1)"
+                    >
+                      Top
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => store.moveLayerToBack(selectedSlot)}
+                      className="rounded bg-white/8 px-1.5 py-0.5 text-slate-300 hover:bg-white/15"
+                      title="Move selected layer to very back"
+                    >
+                      Bottom
+                    </button>
+                  </div>
+                )}
+              </div>
+              <div className="max-h-[175px] space-y-0.5 overflow-y-auto pr-0.5">
+                {rig.layerStack.map((slot, idx) => {
+                  const meta = SLOT_META_BY_ID[slot];
+                  const isSel = selectedSlot === slot;
+                  const thumb = rig.partDataUrls[slot];
+                  const enabled = rig.partEnabled[slot] !== false;
+                  return (
+                    <div
+                      key={slot}
+                      onClick={() => {
+                        setSelectedCategory(meta.category);
+                        setSelectedSlot(slot);
+                        store.setShowStageTransformBox(true);
+                      }}
+                      className={`flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 text-[11px] transition ${
+                        isSel
+                          ? "bg-cyan-500/20 text-cyan-100 ring-1 ring-cyan-400/50"
+                          : "hover:bg-white/8 text-slate-300"
+                      } ${!enabled ? "opacity-45" : ""}`}
+                    >
+                      <span className="w-5 shrink-0 font-mono text-[10px] text-muted-foreground">
+                        #{idx + 1}
+                      </span>
+                      <div className="flex h-5 w-5 shrink-0 items-center justify-center overflow-hidden rounded border border-white/10 bg-black/40">
+                        {thumb ? (
+                          <img src={thumb} alt={meta.title} className="max-h-4 max-w-4 object-contain" />
+                        ) : (
+                          <span className="text-[8px] text-muted-foreground">—</span>
+                        )}
+                      </div>
+                      <span className="min-w-0 flex-1 truncate">{meta.title}</span>
+                      <div
+                        className="flex items-center gap-0.5"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => store.moveLayerForward(slot)}
+                          disabled={idx === 0}
+                          className="rounded p-0.5 text-slate-400 hover:bg-white/15 hover:text-white disabled:opacity-20"
+                          title="Bring Forward (higher in stack)"
+                        >
+                          <ArrowUp className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => store.moveLayerBackward(slot)}
+                          disabled={idx === rig.layerStack.length - 1}
+                          className="rounded p-0.5 text-slate-400 hover:bg-white/15 hover:text-white disabled:opacity-20"
+                          title="Send Backward (lower in stack)"
+                        >
+                          <ArrowDown className="h-3 w-3" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
           </div>
         ) : (
           /* Proportions & Motion Tab */
@@ -605,6 +739,15 @@ export function PuppetStudioInspector({
                 step={0.01}
                 format={(v) => `${Math.round(v * 100)}%`}
                 onChange={(v) => store.updateRig((p) => ({ ...p, handScale: v }))}
+              />
+              <CompactSlider
+                label="Hand & Arm Depth Perspective"
+                value={rig.handDepthScaleAmount ?? 0.5}
+                min={0}
+                max={2.0}
+                step={0.05}
+                format={(v) => `${Math.round(v * 100)}%`}
+                onChange={(v) => store.updateRig((p) => ({ ...p, handDepthScaleAmount: v }))}
               />
               <CompactSlider
                 label="Arm Length"
@@ -685,12 +828,12 @@ export function PuppetStudioInspector({
 
             <SectionCard title="Head & Expression Motion">
               <CompactSlider
-                label="Head Move"
+                label="Puppet / Torso Follows Head"
                 value={rig.headMoveAmount}
                 min={0}
                 max={2}
                 step={0.05}
-                format={(v) => `${Math.round(v * 100)}%`}
+                format={(v) => (v <= 0.01 ? "0% (Planted)" : `${Math.round(v * 100)}%`)}
                 onChange={(v) => store.updateRig((p) => ({ ...p, headMoveAmount: v }))}
               />
               <CompactSlider
@@ -712,10 +855,10 @@ export function PuppetStudioInspector({
                 onChange={(v) => store.updateRig((p) => ({ ...p, headTurnParallax: v }))}
               />
               <CompactSlider
-                label="Depth Scale"
+                label="Head / Camera Depth Scale"
                 value={rig.headScaleAmount}
                 min={0}
-                max={1}
+                max={1.5}
                 step={0.05}
                 format={(v) => `${Math.round(v * 100)}%`}
                 onChange={(v) => store.updateRig((p) => ({ ...p, headScaleAmount: v }))}
@@ -824,6 +967,11 @@ export function PuppetStudioInspector({
                   checked={rig.showFullBodyLegs}
                   onChange={(v) => store.updateRig((p) => ({ ...p, showFullBodyLegs: v }))}
                 />
+                <ToggleRow
+                  label="Pin Feet to Ground (Squat / Jump IK)"
+                  checked={rig.pinFeetToGround}
+                  onChange={(v) => store.updateRig((p) => ({ ...p, pinFeetToGround: v }), true)}
+                />
               </div>
             </SectionCard>
           </div>
@@ -833,6 +981,391 @@ export function PuppetStudioInspector({
       {/* Status Footer */}
       <div className="border-t border-border/50 bg-black/30 px-3 py-1.5 text-[10px] text-muted-foreground">
         {store.statusMessage}
+      </div>
+
+      {/* Expanded Precision Pin Editor Modal */}
+      {pinModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-6 backdrop-blur-sm"
+          onClick={() => setPinModalOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="flex h-[82vh] w-[min(92vw,960px)] flex-col overflow-hidden rounded-2xl border border-cyan-400/30 bg-[#12161f] shadow-2xl"
+          >
+            <div className="flex items-center justify-between border-b border-white/10 px-4 py-2.5">
+              <div className="flex items-center gap-2">
+                <Pin className="h-4 w-4 text-cyan-400" />
+                <span className="text-sm font-semibold text-white">
+                  Precision Pin Editor — {selectedMeta.title}
+                </span>
+                <span className="text-[11px] text-slate-400">
+                  Drag pins • Arrow keys nudge (Shift = fast, Alt = fine) • Scroll to zoom
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <div className="inline-flex items-center rounded-md border border-white/15 bg-black/40">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setModalPinZoom((z) => Math.max(1.0, Number((z - 0.5).toFixed(2))))
+                    }
+                    className="px-2 py-1 text-slate-300 hover:text-white"
+                  >
+                    <ZoomOut className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setModalPinZoom(1.0)}
+                    className="min-w-[46px] px-1.5 text-center font-mono text-xs text-cyan-200"
+                  >
+                    {Math.round(modalPinZoom * 100)}%
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setModalPinZoom((z) => Math.min(5.0, Number((z + 0.5).toFixed(2))))
+                    }
+                    className="px-2 py-1 text-slate-300 hover:text-white"
+                  >
+                    <ZoomIn className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPinModalOpen(false)}
+                  className="inline-flex items-center gap-1 rounded-md bg-cyan-500 px-3 py-1 text-xs font-semibold text-black hover:bg-cyan-400"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  Done
+                </button>
+              </div>
+            </div>
+
+            <div className="flex min-h-0 flex-1">
+              <div className="min-w-0 flex-1 p-3">
+                <InteractivePinCanvas
+                  slot={selectedSlot}
+                  title={selectedMeta.title}
+                  dataUrl={selectedDataUrl}
+                  naturalWidth={selectedImg?.naturalWidth ?? 1}
+                  naturalHeight={selectedImg?.naturalHeight ?? 1}
+                  pins={selectedPins}
+                  selectedPinId={store.selectedPinId}
+                  height="100%"
+                  zoom={modalPinZoom}
+                  maxZoom={5.0}
+                  showPinLabels
+                  onZoomChange={setModalPinZoom}
+                  onSelectPin={(id) => store.setSelectedPinId(id)}
+                  onStartDrag={() => store.updateRig((p) => ({ ...p }), true)}
+                  onUpdatePin={(pinId, u, v) => store.updatePin(selectedSlot, pinId, u, v, false)}
+                  onResetPin={(pinId) => store.resetSinglePin(selectedSlot, pinId)}
+                />
+              </div>
+
+              {/* Right Sidebar: Pin List + Exact X/Y Sliders */}
+              <div className="flex w-64 shrink-0 flex-col gap-2 overflow-y-auto border-l border-white/10 bg-black/25 p-3">
+                <div className="text-[10.5px] font-semibold uppercase tracking-wider text-cyan-300">
+                  Joint Pins ({selectedPins.length})
+                </div>
+                {selectedPins.map((pin) => {
+                  const isSel = store.selectedPinId === pin.id;
+                  return (
+                    <div
+                      key={pin.id}
+                      onClick={() => store.setSelectedPinId(pin.id)}
+                      className={`cursor-pointer rounded-lg border p-2 text-xs transition ${
+                        isSel
+                          ? "border-amber-400/60 bg-amber-400/12"
+                          : "border-white/10 bg-white/[0.03] hover:bg-white/[0.07]"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="font-semibold text-white">{pin.name}</span>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            store.resetSinglePin(selectedSlot, pin.id);
+                          }}
+                          className="text-[10px] text-cyan-300 hover:underline"
+                          title="Reset this pin to default"
+                        >
+                          Reset
+                        </button>
+                      </div>
+                      <div className="mt-0.5 text-[10px] text-slate-400">
+                        {pin.trackedSourceLabel}
+                      </div>
+                      <div className="mt-2 space-y-1">
+                        <CompactSlider
+                          label="X"
+                          value={pin.x}
+                          min={0.02}
+                          max={0.98}
+                          step={0.002}
+                          format={(v) => `${(v * 100).toFixed(1)}%`}
+                          onChange={(v) => store.updatePin(selectedSlot, pin.id, v, pin.y, false)}
+                        />
+                        <CompactSlider
+                          label="Y"
+                          value={pin.y}
+                          min={0.02}
+                          max={0.98}
+                          step={0.002}
+                          format={(v) => `${(v * 100).toFixed(1)}%`}
+                          onChange={(v) => store.updatePin(selectedSlot, pin.id, pin.x, v, false)}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── Aspect-Accurate, Zoomable & Pannable Pin Rigging Canvas ────────────────
+
+function InteractivePinCanvas({
+  slot,
+  title,
+  dataUrl,
+  naturalWidth,
+  naturalHeight,
+  pins,
+  selectedPinId,
+  height,
+  zoom,
+  maxZoom = 4.0,
+  showPinLabels = false,
+  onZoomChange,
+  onSelectPin,
+  onStartDrag,
+  onUpdatePin,
+  onResetPin,
+}: {
+  slot: PuppetPartSlot;
+  title: string;
+  dataUrl?: string;
+  naturalWidth: number;
+  naturalHeight: number;
+  pins: { id: string; name: string; trackedSourceLabel: string; x: number; y: number }[];
+  selectedPinId: string | null;
+  height: number | "100%";
+  zoom: number;
+  maxZoom?: number;
+  showPinLabels?: boolean;
+  onZoomChange: (nextZoom: number) => void;
+  onSelectPin: (pinId: string) => void;
+  onStartDrag: () => void;
+  onUpdatePin: (pinId: string, u: number, v: number) => void;
+  onResetPin: (pinId: string) => void;
+}) {
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const imageBoxRef = useRef<HTMLDivElement | null>(null);
+  const draggingPinRef = useRef<string | null>(null);
+  const panRef = useRef<{
+    startX: number;
+    startY: number;
+    scrollLeft: number;
+    scrollTop: number;
+  } | null>(null);
+  const [viewportSize, setViewportSize] = useState({ w: 260, h: 240 });
+
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const measure = () => {
+      const r = el.getBoundingClientRect();
+      if (r.width > 20 && r.height > 20) {
+        setViewportSize({ w: r.width, h: r.height });
+      }
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [height, slot]);
+
+  const aspect = Math.max(0.15, Math.min(6.0, naturalWidth / Math.max(1, naturalHeight)));
+  const availW = Math.max(80, viewportSize.w - 20);
+  const availH = Math.max(80, viewportSize.h - 20);
+  let fitW = availW;
+  let fitH = availH;
+  if (availW / availH > aspect) {
+    fitH = availH;
+    fitW = availH * aspect;
+  } else {
+    fitW = availW;
+    fitH = availW / aspect;
+  }
+  const displayW = Math.max(40, Math.round(fitW * zoom));
+  const displayH = Math.max(40, Math.round(fitH * zoom));
+
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
+  const onZoomChangeRef = useRef(onZoomChange);
+  onZoomChangeRef.current = onZoomChange;
+
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (Math.abs(e.deltaY) < 1) return;
+      e.preventDefault();
+      const delta = e.deltaY < 0 ? 0.25 : -0.25;
+      onZoomChangeRef.current(
+        Math.max(1.0, Math.min(maxZoom, Number((zoomRef.current + delta).toFixed(2)))),
+      );
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [maxZoom]);
+
+  const updateFromClient = (clientX: number, clientY: number, pinId: string) => {
+    const box = imageBoxRef.current?.getBoundingClientRect();
+    if (!box || box.width <= 0 || box.height <= 0) return;
+    const u = (clientX - box.left) / box.width;
+    const v = (clientY - box.top) / box.height;
+    onUpdatePin(pinId, u, v);
+  };
+
+  return (
+    <div
+      ref={viewportRef}
+      tabIndex={0}
+      style={{ height: typeof height === "number" ? `${height}px` : height }}
+      onKeyDown={(e) => {
+        if (!selectedPinId) return;
+        const pin = pins.find((p) => p.id === selectedPinId);
+        if (!pin) return;
+        const step = e.shiftKey ? 0.02 : e.altKey ? 0.001 : 0.005;
+        let dx = 0;
+        let dy = 0;
+        if (e.key === "ArrowLeft") dx = -step;
+        else if (e.key === "ArrowRight") dx = step;
+        else if (e.key === "ArrowUp") dy = -step;
+        else if (e.key === "ArrowDown") dy = step;
+        else return;
+        e.preventDefault();
+        onUpdatePin(pin.id, pin.x + dx, pin.y + dy);
+      }}
+      onPointerDown={(e) => {
+        if (zoom <= 1.01 || e.button !== 0) return;
+        const el = viewportRef.current;
+        if (!el) return;
+        panRef.current = {
+          startX: e.clientX,
+          startY: e.clientY,
+          scrollLeft: el.scrollLeft,
+          scrollTop: el.scrollTop,
+        };
+      }}
+      onPointerMove={(e) => {
+        if (draggingPinRef.current) {
+          updateFromClient(e.clientX, e.clientY, draggingPinRef.current);
+          return;
+        }
+        const pan = panRef.current;
+        const el = viewportRef.current;
+        if (pan && el) {
+          el.scrollLeft = pan.scrollLeft - (e.clientX - pan.startX);
+          el.scrollTop = pan.scrollTop - (e.clientY - pan.startY);
+        }
+      }}
+      onPointerUp={() => {
+        draggingPinRef.current = null;
+        panRef.current = null;
+      }}
+      onPointerLeave={() => {
+        draggingPinRef.current = null;
+        panRef.current = null;
+      }}
+      className={`overflow-auto rounded-lg border border-white/10 bg-[repeating-conic-gradient(#232834_0%_25%,#181c26_0%_50%)] bg-[length:12px_12px] p-2 outline-none focus:border-cyan-400/60 ${
+        zoom > 1.01 ? "cursor-grab active:cursor-grabbing" : ""
+      }`}
+    >
+      <div className="flex min-h-full min-w-full items-center justify-center">
+        <div
+          ref={imageBoxRef}
+          style={{ width: displayW, height: displayH }}
+          className="relative shrink-0 select-none"
+        >
+          {dataUrl ? (
+            <img
+              src={dataUrl}
+              alt={title}
+              draggable={false}
+              className="pointer-events-none block h-full w-full"
+            />
+          ) : (
+            <div className="flex h-full w-full items-center justify-center rounded border border-dashed border-white/15 text-[11px] text-muted-foreground">
+              No graphic loaded
+            </div>
+          )}
+
+          {/* Pixel-Accurate Draggable Rig Pins */}
+          {pins.map((pin) => {
+            const active = selectedPinId === pin.id;
+            return (
+              <div
+                key={pin.id}
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                  draggingPinRef.current = pin.id;
+                  onSelectPin(pin.id);
+                  onStartDrag();
+                }}
+                onPointerMove={(e) => {
+                  if (draggingPinRef.current !== pin.id) return;
+                  e.stopPropagation();
+                  updateFromClient(e.clientX, e.clientY, pin.id);
+                }}
+                onPointerUp={(e) => {
+                  if (draggingPinRef.current !== pin.id) return;
+                  e.stopPropagation();
+                  if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                    e.currentTarget.releasePointerCapture(e.pointerId);
+                  }
+                  draggingPinRef.current = null;
+                }}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  onResetPin(pin.id);
+                }}
+                style={{
+                  left: `${pin.x * 100}%`,
+                  top: `${pin.y * 100}%`,
+                }}
+                title={`${pin.name} (${(pin.x * 100).toFixed(1)}%, ${(pin.y * 100).toFixed(1)}%) — ${pin.trackedSourceLabel} — Double-click to reset`}
+                className={`absolute -translate-x-1/2 -translate-y-1/2 cursor-move rounded-full border-2 transition-transform ${
+                  active
+                    ? "z-20 h-4 w-4 scale-115 border-white bg-amber-400 shadow-lg ring-2 ring-black/60"
+                    : "z-10 h-3.5 w-3.5 border-black bg-cyan-400 hover:scale-125"
+                }`}
+              >
+                {(showPinLabels || active) && (
+                  <span
+                    className={`pointer-events-none absolute left-1/2 top-full mt-1 -translate-x-1/2 whitespace-nowrap rounded px-1.5 py-0.5 text-[9.5px] font-medium shadow ${
+                      active
+                        ? "bg-amber-400 font-semibold text-black"
+                        : "border border-cyan-400/30 bg-black/80 text-cyan-100"
+                    }`}
+                  >
+                    {pin.name}
+                  </span>
+                )}
+              </div>
+            );
+          })}
+        </div>
       </div>
     </div>
   );

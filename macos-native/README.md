@@ -94,8 +94,8 @@ macos-native/
 ├── build-app.sh                     # Release build & ad-hoc code-signing script
 ├── README.md                        # Native app documentation
 ├── Resources/                       # App icon & Aurora Fox bundled cutouts
-└── Sources/HandOSCNative/
-    ├── HandOSCNativeApp.swift       # App entry point, lifecycle & AppKit window persistence overrides
+└── Sources/2DPuppetStudio/
+    ├── PuppetStudioApp.swift        # App entry point, lifecycle & AppKit window persistence overrides
     ├── Models/
     │   ├── AnimationModel.swift     # Canonical PuppetPose, AnimationClip, cubic Bezier curves & 60fps clock
     │   ├── KeyframeSimplifier.swift # 4-stage mocap keyframe reduction & tracking-glitch scrubber

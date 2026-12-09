@@ -1,6 +1,6 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
-import { HandOscApp } from "../src/components/HandOscApp";
+import { PuppetStudioApp } from "../src/components/PuppetStudioApp";
 import "../src/styles.css";
 
 class AppErrorBoundary extends React.Component<
@@ -47,6 +47,6 @@ if (!container) {
 
 createRoot(container).render(
   <AppErrorBoundary>
-    <HandOscApp />
+    <PuppetStudioApp />
   </AppErrorBoundary>,
 );

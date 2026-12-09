@@ -2,17 +2,17 @@
 import PackageDescription
 
 let package = Package(
-    name: "HandOSCNative",
+    name: "2DPuppetStudio",
     platforms: [
         .macOS(.v14)
     ],
     products: [
-        .executable(name: "HandOSCNative", targets: ["HandOSCNative"])
+        .executable(name: "2DPuppetStudio", targets: ["PuppetStudio2D"])
     ],
     targets: [
         .executableTarget(
-            name: "HandOSCNative",
-            path: "Sources/HandOSCNative"
+            name: "PuppetStudio2D",
+            path: "Sources/2DPuppetStudio"
         )
     ]
 )

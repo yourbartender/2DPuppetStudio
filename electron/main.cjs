@@ -11,7 +11,7 @@ const ndiBridge = new NdiSenderBridge();
 
 function createWindow() {
   win = new BrowserWindow({
-    title: "Puppet Studio",
+    title: "2D Puppet Studio",
     width: 1400,
     height: 900,
     minWidth: 1100,

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { AnimationClip } from "@/lib/animationModel";
 
 export type PuppetCharacterPreset = "aurora_fox" | "human";
 
@@ -164,11 +165,13 @@ export interface PuppetPersistedRigState {
   mouthSpriteScale: number;
   characterScale: number;
   handScale: number;
+  handDepthScaleAmount?: number;
   armLengthScale: number;
   armThicknessScale: number;
   legLengthScale: number;
   legThicknessScale: number;
   showFullBodyLegs: boolean;
+  pinFeetToGround?: boolean;
   stageBackground: PuppetStageBackground;
 
   partWidthScale?: Record<string, number>;
@@ -191,6 +194,8 @@ export interface PuppetPersistedRigState {
   followChildrenOnMove?: boolean;
   followChildrenOnRotate?: boolean;
   armReachExaggeration?: number;
+  animations?: AnimationClip[];
+  activeAnimationId?: string;
 }
 
 export interface PuppetRigState {
@@ -228,12 +233,14 @@ export interface PuppetRigState {
 
   characterScale: number;
   handScale: number;
+  handDepthScaleAmount: number;
   armLengthScale: number;
   armThicknessScale: number;
   armReachExaggeration: number;
   legLengthScale: number;
   legThicknessScale: number;
   showFullBodyLegs: boolean;
+  pinFeetToGround: boolean;
   stageBackground: PuppetStageBackground;
 
   stageOffsetX: number;
@@ -244,6 +251,8 @@ export interface PuppetRigState {
   jawWarpEnabled: boolean;
   followChildrenOnMove: boolean;
   followChildrenOnRotate: boolean;
+  animations?: AnimationClip[];
+  activeAnimationId?: string;
 }
 
 export function defaultLayerStack(): PuppetPartSlot[] {
@@ -810,12 +819,14 @@ export function createDemoHumanState(): PuppetRigState {
 
     characterScale: 0.34,
     handScale: 0.16,
+    handDepthScaleAmount: 0.5,
     armLengthScale: 1.0,
     armThicknessScale: 1.0,
     armReachExaggeration: 0.35,
     legLengthScale: 1.0,
     legThicknessScale: 1.0,
     showFullBodyLegs: true,
+    pinFeetToGround: true,
     stageBackground: "dark",
 
     stageOffsetX: 0,
@@ -885,12 +896,14 @@ export function serializeToPersistedState(
     mouthSpriteScale: state.mouthSpriteScale,
     characterScale: state.characterScale,
     handScale: state.handScale,
+    handDepthScaleAmount: state.handDepthScaleAmount,
     armLengthScale: state.armLengthScale,
     armThicknessScale: state.armThicknessScale,
     armReachExaggeration: state.armReachExaggeration,
     legLengthScale: state.legLengthScale,
     legThicknessScale: state.legThicknessScale,
     showFullBodyLegs: state.showFullBodyLegs,
+    pinFeetToGround: state.pinFeetToGround,
     stageBackground: state.stageBackground,
 
     partWidthScale: state.partWidthScale as Record<string, number>,
@@ -914,6 +927,8 @@ export function serializeToPersistedState(
     jawWarpEnabled: state.jawWarpEnabled,
     followChildrenOnMove: state.followChildrenOnMove,
     followChildrenOnRotate: state.followChildrenOnRotate,
+    animations: state.animations,
+    activeAnimationId: state.activeAnimationId,
   };
 }
 
@@ -995,12 +1010,14 @@ export function deserializePersistedState(
 
     characterScale: raw.characterScale ?? 0.34,
     handScale: raw.handScale ?? 0.16,
+    handDepthScaleAmount: raw.handDepthScaleAmount ?? 0.5,
     armLengthScale: raw.armLengthScale ?? 1.0,
     armThicknessScale: raw.armThicknessScale ?? 1.0,
     armReachExaggeration: raw.armReachExaggeration ?? 0.35,
     legLengthScale: raw.legLengthScale ?? 1.0,
     legThicknessScale: raw.legThicknessScale ?? 1.0,
     showFullBodyLegs: raw.showFullBodyLegs ?? true,
+    pinFeetToGround: raw.pinFeetToGround ?? true,
     stageBackground: raw.stageBackground ?? "dark",
 
     stageOffsetX: raw.puppetStageOffsetX ?? 0,
@@ -1011,6 +1028,8 @@ export function deserializePersistedState(
     jawWarpEnabled: raw.jawWarpEnabled ?? true,
     followChildrenOnMove: raw.followChildrenOnMove ?? true,
     followChildrenOnRotate: raw.followChildrenOnRotate ?? true,
+    animations: raw.animations,
+    activeAnimationId: raw.activeAnimationId,
   };
 }
 

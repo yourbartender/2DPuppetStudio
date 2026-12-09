@@ -1,20 +1,20 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { HandOscApp } from "@/components/HandOscApp";
+import { PuppetStudioApp } from "@/components/PuppetStudioApp";
 
 export const Route = createFileRoute("/")({
   component: Index,
   head: () => ({
     meta: [
-      { title: "HandOSC — MediaPipe Hands to OSC for macOS" },
+      { title: "2D Puppet Studio" },
       {
         name: "description",
         content:
-          "Desktop app translating Google MediaPipe hand tracking into OSC messages for Max/MSP, Ableton, TouchDesigner and more.",
+          "2D Puppet Studio — Real-time 2D character rigging, animation timeline, body/hand/face tracking, NDI and OSC.",
       },
     ],
   }),
 });
 
 function Index() {
-  return <HandOscApp />;
+  return <PuppetStudioApp />;
 }

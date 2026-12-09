@@ -87,4 +87,13 @@ pnpm-debug.log*
 # Cloudflare & Wrangler
 # ==========================================
 .wrangler/
-puppets/Maskotti Revontulikettu.puppet_electron.json
+
+# ==========================================
+# Custom Local Puppet Rigs, Built Apps & Private Source Assets
+# (Only root human_character.puppet.json is tracked as the default GitHub character)
+# ==========================================
+puppets/
+built-apps/
+releases/
+source-assets/
+RESTORE_ON_NEW_MAC.txt

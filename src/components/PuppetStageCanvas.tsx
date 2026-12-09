@@ -12,6 +12,13 @@ import {
   Activity,
   Link2,
   RotateCw,
+  ChevronDown,
+  FolderOpen,
+  FilePlus2,
+  Save,
+  UserRound,
+  Anchor,
+  Move,
 } from "lucide-react";
 import {
   getPin,
@@ -23,12 +30,23 @@ import {
   type PuppetStore,
 } from "@/lib/puppetModel";
 import {
-  VISEME_LABELS,
   type CalibrationBaseline,
-  type SpeechViseme,
   type TrackedFrame,
   type TrackedHand,
 } from "@/lib/trackingTypes";
+import type { Landmark } from "@/lib/gestures";
+import {
+  CH,
+  blendPoses,
+  evaluateClipAt,
+  extractPoseFromFrame,
+  getArmedGroupSet,
+  nearestKeyframeTime,
+  setScalarKeyframe,
+  subTrackForStageSlot,
+  type AnimationController,
+  type PuppetPose,
+} from "@/lib/animationModel";
 import { sendNdiRgbaFrame, type NdiBackgroundMode } from "@/lib/oscBridge";
 
 interface Point {
@@ -132,6 +150,8 @@ type HandleKind =
 
 interface PlacedStagePart {
   slot: PuppetPartSlot;
+  /** Pin-owning slot (differs from `slot` only for mirrored fallback limbs or back-of-hand swaps) */
+  pinSlot?: PuppetPartSlot;
   image: HTMLImageElement | undefined;
   localW: number;
   localH: number;
@@ -147,11 +167,39 @@ interface StageLayoutResult {
   parts: PlacedStagePart[]; // Ordered Back-to-Front (index 0 = backmost, last = frontmost)
   stagePins: { point: Point; color: string }[];
   trackedHandChains: { wristStage: Point; hand: TrackedHand; visualScale: number }[];
+  groundAnkleY: number;
+}
+
+interface StageEditablePin {
+  key: string;
+  partSlot: PuppetPartSlot;
+  pinSlot: PuppetPartSlot;
+  pinId: string;
+  name: string;
+  trackedSourceLabel: string;
+  x: number;
+  y: number;
+  viewPt: Point;
+  isSelectedPart: boolean;
+  isSelectedPin: boolean;
+  localW: number;
+  localH: number;
+  viewXf: Mat2D;
+}
+
+interface TimelinePoseOverrides {
+  rootOffset?: Point;
+  torsoRollRad?: number;
+  bodyTurn?: number;
+  tailSwayRad?: number;
+  suppressTailIdle?: boolean;
 }
 
 interface TransformDragSession {
   slot: PuppetPartSlot;
   handle: HandleKind;
+  isAnimateKeyframe: boolean;
+  didPushAnimUndo: boolean;
   startWidth: number;
   startHeight: number;
   startRotationDeg: number;
@@ -173,9 +221,13 @@ interface PuppetStageCanvasProps {
   frameRef: React.MutableRefObject<TrackedFrame>;
   calibration: CalibrationBaseline;
   countdownSeconds: number | null;
-  viseme: SpeechViseme;
+  poseCountdownDuration: number;
+  onChangePoseCountdownDuration: (seconds: number) => void;
   onCalibrateNow: () => void;
   onStartCountdown: () => void;
+  onOpenLoadRig: () => void;
+  onOpenNewRig: () => void;
+  anim?: AnimationController;
   isFullStage: boolean;
   onToggleFullStage: () => void;
   cleanFeed?: boolean;
@@ -183,6 +235,196 @@ interface PuppetStageCanvasProps {
   allowPartEditing?: boolean;
   ndiEnabled?: boolean;
   ndiBgMode?: NdiBackgroundMode;
+}
+
+type StageIKHandleKind = "torsoRoot" | "leftHand" | "rightHand" | "leftFoot" | "rightFoot";
+
+interface StageIKHandlePos {
+  kind: StageIKHandleKind;
+  label: string;
+  color: string;
+  viewPt: Point;
+  originStage: Point;
+  spanStage: number;
+}
+
+function buildEffectiveFrameAndRigFromPose(
+  pose: PuppetPose,
+  rig: PuppetRigState,
+  cal: CalibrationBaseline,
+): { frame: TrackedFrame; rig: PuppetRigState } {
+  const frameAspect = 16 / 9;
+  const cx = 0.5;
+  const shHalf = 0.11;
+  const shY = 0.42;
+  const camShoulderSpanNorm = 2 * shHalf * frameAspect;
+  const realHeadCameraH = 0.085 * 2.8;
+  // Exact inverse of computeStageLayout's camTotalArmReachStage / isoUnit so recorded & played reach match 1:1
+  const armSpanNorm =
+    cal.calibratedUpperArmLen &&
+    cal.calibratedForearmLen &&
+    cal.calibratedUpperArmLen + cal.calibratedForearmLen > 0.08
+      ? cal.calibratedUpperArmLen + cal.calibratedForearmLen
+      : Math.max(camShoulderSpanNorm * 1.48, realHeadCameraH * 1.85);
+  const hipHalf = 0.08;
+  const hipY = 0.62;
+  const legSpanNorm = Math.max(0.24, camShoulderSpanNorm * 2.2);
+
+  const poseLandmarks: Landmark[] = Array.from({ length: 33 }, () => ({
+    x: 0.5,
+    y: 0.5,
+    z: 0,
+    visibility: 0,
+  }));
+  const poseJointFresh: boolean[] = Array.from({ length: 33 }, () => false);
+
+  // Shoulders (already mirrored screen space since computeStageLayout reads x directly!)
+  const lShX = cx - shHalf;
+  const rShX = cx + shHalf;
+  const torsoTiltDy = Math.sin(pose.torsoRoll) * shHalf * frameAspect;
+  poseLandmarks[11] = { x: lShX, y: shY - torsoTiltDy, z: 0, visibility: 1 };
+  poseLandmarks[12] = { x: rShX, y: shY + torsoTiltDy, z: 0, visibility: 1 };
+  poseJointFresh[11] = true;
+  poseJointFresh[12] = true;
+
+  const hands: TrackedHand[] = [];
+  const addArm = (isLeft: boolean, arm: PuppetPose["leftArm"]) => {
+    if (!arm.isActive) return;
+    const sh = isLeft ? poseLandmarks[11] : poseLandmarks[12];
+    const wx = sh.x + (arm.ikX * armSpanNorm) / frameAspect;
+    const wy = sh.y + arm.ikY * armSpanNorm;
+    const wrIdx = isLeft ? 15 : 16;
+    const elIdx = isLeft ? 13 : 14;
+    const outSign = isLeft ? -1 : 1;
+    poseLandmarks[wrIdx] = { x: wx, y: wy, z: 0, visibility: 1 };
+    poseLandmarks[elIdx] = {
+      x: (sh.x + wx) * 0.5 + (outSign * 0.04 * arm.elbowPole) / frameAspect,
+      y: (sh.y + wy) * 0.5 + 0.05,
+      z: 0,
+      visibility: 1,
+    };
+    poseJointFresh[wrIdx] = true;
+    poseJointFresh[elIdx] = true;
+
+    const lms: Landmark[] = Array.from({ length: 21 }, () => ({ x: wx, y: wy, z: 0 }));
+    hands.push({
+      label: isLeft ? "L" : "R",
+      landmarks: lms,
+      wristAngle: arm.wristAngle,
+      scale: arm.depthScale,
+      palmFacingSign: arm.palmFlip,
+      fingerCurls: [arm.fingerCurl, arm.fingerCurl, arm.fingerCurl, arm.fingerCurl, arm.fingerCurl],
+      gesture: arm.gesture ?? "",
+      gestureScore: 1,
+      pinch: 0,
+      isGhost: false,
+      returnToRestBlend: 0,
+    });
+  };
+  addArm(true, pose.leftArm);
+  addArm(false, pose.rightArm);
+
+  // Legs
+  poseLandmarks[23] = { x: cx - hipHalf, y: hipY, z: 0, visibility: 1 };
+  poseLandmarks[24] = { x: cx + hipHalf, y: hipY, z: 0, visibility: 1 };
+  poseJointFresh[23] = true;
+  poseJointFresh[24] = true;
+
+  const addLeg = (isLeft: boolean, leg: PuppetPose["leftLeg"]) => {
+    if (!leg.isActive) return;
+    const hip = isLeft ? poseLandmarks[23] : poseLandmarks[24];
+    const targetDxIso = leg.ikX * legSpanNorm;
+    const targetDyIso = (0.92 + leg.ikY) * legSpanNorm;
+    const thighN = legSpanNorm * 0.5;
+    const shinN = legSpanNorm * 0.5;
+    const rawD = Math.max(0.02 * legSpanNorm, Math.hypot(targetDxIso, targetDyIso));
+    const clampedD = clamp(rawD, 0.06 * legSpanNorm, (thighN + shinN) * 0.992);
+    const baseAng = Math.atan2(targetDyIso, targetDxIso);
+    const cosA = clamp((thighN * thighN + clampedD * clampedD - shinN * shinN) / Math.max(1e-4, 2 * thighN * clampedD), -1, 1);
+    const bend = Math.acos(cosA);
+    const outSign = isLeft ? -1 : 1;
+    const kPlus = { x: Math.cos(baseAng + bend) * thighN, y: Math.sin(baseAng + bend) * thighN };
+    const kMinus = { x: Math.cos(baseAng - bend) * thighN, y: Math.sin(baseAng - bend) * thighN };
+    const midX = Math.cos(baseAng) * clampedD * 0.5;
+    const midY = Math.sin(baseAng) * clampedD * 0.5;
+    const dotPlus = (kPlus.x - midX) * outSign * (leg.kneePole || 1) + (kPlus.y - midY) * 0.15;
+    const dotMinus = (kMinus.x - midX) * outSign * (leg.kneePole || 1) + (kMinus.y - midY) * 0.15;
+    const chosenK = dotPlus >= dotMinus ? kPlus : kMinus;
+
+    const ax = hip.x + (Math.cos(baseAng) * clampedD) / frameAspect;
+    const ay = hip.y + Math.sin(baseAng) * clampedD;
+    const knIdx = isLeft ? 25 : 26;
+    const anIdx = isLeft ? 27 : 28;
+    poseLandmarks[knIdx] = {
+      x: hip.x + chosenK.x / frameAspect,
+      y: hip.y + chosenK.y,
+      z: 0,
+      visibility: 1,
+    };
+    poseLandmarks[anIdx] = { x: ax, y: ay, z: 0, visibility: 1 };
+    poseJointFresh[knIdx] = true;
+    poseJointFresh[anIdx] = true;
+  };
+  addLeg(true, pose.leftLeg);
+  addLeg(false, pose.rightLeg);
+
+  const syntheticFrame: TrackedFrame = {
+    timestamp: performance.now(),
+    isMirrored: false, // Already in screen space!
+    frameAspect,
+    hands,
+    poseLandmarks,
+    poseJointFresh,
+    posePresent: true,
+    poseReturnBlend: 0,
+    hasAnyTracking: true,
+    face: {
+      present: true,
+      rawAnchorX: cx,
+      rawAnchorY: 0.28,
+      rawIOD: 0.085,
+      rawVerticalSkull: 0.14,
+      headX: pose.headX,
+      headY: pose.headY,
+      headScale: pose.rootScale,
+      roll: pose.headRoll,
+      yaw: pose.headYaw,
+      pitch: pose.headPitch,
+      mouthOpen: pose.mouthOpen,
+      mouthSmile: pose.mouthSmile,
+      mouthPucker: pose.mouthPucker,
+      browRaise: pose.browRaise,
+      browFurrow: pose.browFurrow,
+      eyeBlinkL: pose.blinkL,
+      eyeBlinkR: pose.blinkR,
+      viseme: pose.viseme,
+    },
+  };
+
+  // Merge additive FK overrides + clip idle/auto-blink toggles
+  const nextRot = { ...rig.partRotationOffset };
+  const nextOffX = { ...rig.partOffsetX };
+  const nextOffY = { ...rig.partOffsetY };
+  for (const [slot, deg] of Object.entries(pose.partFkRotDeg)) {
+    if (deg) nextRot[slot as PuppetPartSlot] = (nextRot[slot as PuppetPartSlot] ?? 0) + deg;
+  }
+  for (const [slot, ox] of Object.entries(pose.partOffsetX)) {
+    if (ox) nextOffX[slot as PuppetPartSlot] = (nextOffX[slot as PuppetPartSlot] ?? 0) + ox;
+  }
+  for (const [slot, oy] of Object.entries(pose.partOffsetY)) {
+    if (oy) nextOffY[slot as PuppetPartSlot] = (nextOffY[slot as PuppetPartSlot] ?? 0) + oy;
+  }
+
+  const effectiveRig: PuppetRigState = {
+    ...rig,
+    partRotationOffset: nextRot,
+    partOffsetX: nextOffX,
+    partOffsetY: nextOffY,
+    idleMotionAmount: pose.applyIdleMotion ? rig.idleMotionAmount : 0,
+    autoBlinkEnabled: pose.applyAutoBlink ? rig.autoBlinkEnabled : false,
+  };
+
+  return { frame: syntheticFrame, rig: effectiveRig };
 }
 
 // Tiny alpha-sampling cache for pixel-accurate click-through hit testing
@@ -258,9 +500,13 @@ export function PuppetStageCanvas({
   frameRef,
   calibration,
   countdownSeconds,
-  viseme,
+  poseCountdownDuration,
+  onChangePoseCountdownDuration,
   onCalibrateNow,
   onStartCountdown,
+  onOpenLoadRig,
+  onOpenNewRig,
+  anim,
   isFullStage,
   onToggleFullStage,
   cleanFeed = false,
@@ -279,7 +525,32 @@ export function PuppetStageCanvas({
   const [frozen, setFrozen] = useState(false);
   const [showPins, setShowPins] = useState(false);
   const [ikMenuOpen, setIkMenuOpen] = useState(false);
+  const [charMenuOpen, setCharMenuOpen] = useState(false);
+  const [poseMenuOpen, setPoseMenuOpen] = useState(false);
   const [stageSize, setStageSize] = useState<{ w: number; h: number }>({ w: 800, h: 600 });
+  const [ikHandles, setIkHandles] = useState<StageIKHandlePos[]>([]);
+  const [activeIkDrag, setActiveIkDrag] = useState<StageIKHandleKind | null>(null);
+  const [groundLineViewY, setGroundLineViewY] = useState<number | null>(null);
+  const [stageEditablePins, setStageEditablePins] = useState<StageEditablePin[]>([]);
+  const [activeStagePinKey, setActiveStagePinKey] = useState<string | null>(null);
+  const ikDragRef = useRef<{
+    kind: StageIKHandleKind;
+    originStage: Point;
+    spanStage: number;
+    startStagePt: Point;
+    startRootX: number;
+    startRootY: number;
+    didPushUndo: boolean;
+  } | null>(null);
+  const pinDragSessionRef = useRef<{
+    key: string;
+    pinSlot: PuppetPartSlot;
+    pinId: string;
+    name: string;
+    startInvViewXf: Mat2D;
+    localW: number;
+    localH: number;
+  } | null>(null);
 
   // Interactive transform & context menu state
   const [activeOverlayBox, setActiveOverlayBox] = useState<{
@@ -311,6 +582,8 @@ export function PuppetStageCanvas({
 
   const storeRef = useRef(store);
   storeRef.current = store;
+  const animRef = useRef(anim);
+  animRef.current = anim;
   const calRef = useRef(calibration);
   calRef.current = calibration;
   const zoomRef = useRef(zoom);
@@ -343,6 +616,22 @@ export function PuppetStageCanvas({
     smoothArmR: null,
   });
 
+  // Non-passive Trackpad Pinch (ctrlKey) & Scroll Wheel Zoom on Stage Canvas
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || cleanFeed) return;
+    const onWheel = (e: WheelEvent) => {
+      if (Math.abs(e.deltaY) < 0.5) return;
+      e.preventDefault();
+      // Mac trackpad pinch sends ctrlKey=true with smaller deltaY increments
+      const sensitivity = e.ctrlKey ? 0.01 : 0.0025;
+      const factor = Math.exp(-e.deltaY * sensitivity);
+      setZoom((z) => clamp(Number((z * factor).toFixed(3)), 0.4, 5.0));
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [cleanFeed]);
+
   // Render loop at 60 FPS
   useEffect(() => {
     let raf = 0;
@@ -365,31 +654,116 @@ export function PuppetStageCanvas({
         }
 
         const st = storeRef.current;
-        const isFrozenNow = frozenRef.current || Boolean(transformSessionRef.current);
-        if (!isFrozenNow) {
-          animStateRef.current.lastFrame = frameRef.current;
-          animStateRef.current.frozenTimeSec = nowMs / 1000;
-        }
-        const activeFrame =
-          isFrozenNow && animStateRef.current.lastFrame
-            ? animStateRef.current.lastFrame
-            : frameRef.current;
-        const activeTimeSec = isFrozenNow
-          ? animStateRef.current.frozenTimeSec
-          : nowMs / 1000;
+        const aCtrl = animRef.current;
 
+        // Sample live camera into Animation Timeline when recording!
+        if (aCtrl?.isRecording) {
+          const extracted = extractPoseFromFrame(frameRef.current, calRef.current, st.rig);
+          aCtrl.appendRecordedSample(extracted);
+        }
+
+        const isTimelinePose =
+          Boolean(aCtrl) &&
+          (aCtrl!.sourceMode === "timeline" || aCtrl!.sourceMode === "overdub");
+
+        let activeFrame: TrackedFrame;
+        let effectiveRig: PuppetRigState = st.rig;
+        let activeTimeSec: number;
+        let snapToPose = false;
+        let timelineOverrides: TimelinePoseOverrides | null = null;
+
+        const buildOverridesForPose = (
+          clip: AnimationController["activeClip"],
+          pose: PuppetPose,
+        ): TimelinePoseOverrides => {
+          const ov: TimelinePoseOverrides = {};
+          const has = (ch: string) => (clip.scalarTracks[ch]?.length ?? 0) > 0;
+          if (has(CH.rootX) || has(CH.rootY)) {
+            ov.rootOffset = { x: pose.rootX, y: pose.rootY };
+          }
+          if (has(CH.torsoRoll)) {
+            ov.torsoRollRad = pose.torsoRoll;
+          }
+          if (has(CH.bodyTurn)) {
+            ov.bodyTurn = pose.bodyTurn;
+          }
+          if (has(CH.tailSway)) {
+            ov.tailSwayRad = pose.tailSway;
+            ov.suppressTailIdle = true;
+          }
+          if (has(CH.tailOffX) || has(CH.tailOffY)) {
+            ov.suppressTailIdle = true;
+          }
+          return ov;
+        };
+
+        if (isTimelinePose && aCtrl) {
+          const t = aCtrl.playheadTimeRef.current;
+          const tlPose = evaluateClipAt(aCtrl.activeClip, t);
+          const resolvedPose =
+            aCtrl.sourceMode === "overdub"
+              ? blendPoses(
+                  extractPoseFromFrame(frameRef.current, calRef.current, st.rig).pose,
+                  tlPose,
+                  getArmedGroupSet(aCtrl.activeClip),
+                )
+              : tlPose;
+          const built = buildEffectiveFrameAndRigFromPose(resolvedPose, st.rig, calRef.current);
+          activeFrame = built.frame;
+          effectiveRig = built.rig;
+          activeTimeSec = t;
+          snapToPose = true;
+          timelineOverrides = buildOverridesForPose(aCtrl.activeClip, resolvedPose);
+          // Snap smoothing state directly to timeline pose for crisp zero-lag scrubbing
+          const s = animStateRef.current;
+          s.smoothHeadX = resolvedPose.headX;
+          s.smoothHeadY = resolvedPose.headY;
+          s.smoothRoll = resolvedPose.headRoll;
+          s.smoothYaw = resolvedPose.headYaw;
+          s.smoothPitch = resolvedPose.headPitch;
+          s.smoothMouth = resolvedPose.mouthOpen;
+          s.smoothSmile = resolvedPose.mouthSmile;
+          s.smoothPucker = resolvedPose.mouthPucker;
+          s.smoothBrow = resolvedPose.browRaise;
+          s.smoothFurrow = resolvedPose.browFurrow;
+          s.smoothBlinkL = resolvedPose.blinkL;
+          s.smoothBlinkR = resolvedPose.blinkR;
+          s.smoothArmL = null;
+          s.smoothArmR = null;
+        } else {
+          const isFrozenNow =
+            frozenRef.current ||
+            Boolean(transformSessionRef.current) ||
+            Boolean(pinDragSessionRef.current);
+          if (!isFrozenNow) {
+            animStateRef.current.lastFrame = frameRef.current;
+            animStateRef.current.frozenTimeSec = nowMs / 1000;
+          }
+          activeFrame =
+            isFrozenNow && animStateRef.current.lastFrame
+              ? animStateRef.current.lastFrame
+              : frameRef.current;
+          activeTimeSec = isFrozenNow ? animStateRef.current.frozenTimeSec : nowMs / 1000;
+        }
+
+        const isFrozenNow =
+          !isTimelinePose &&
+          (frozenRef.current ||
+            Boolean(transformSessionRef.current) ||
+            Boolean(pinDragSessionRef.current));
         const layout = computeStageLayout(
           cssW,
           cssH,
-          st.rig,
+          effectiveRig,
           st.images,
           activeFrame,
           calRef.current,
           activeTimeSec,
           animStateRef.current,
-          !isFrozenNow,
+          !isFrozenNow && !snapToPose,
           st.selectedSlot,
           canEditParts,
+          timelineOverrides,
         );
         latestLayoutRef.current = layout.result;
 
@@ -401,24 +775,85 @@ export function PuppetStageCanvas({
             ctx,
             cssW,
             cssH,
-            st.rig,
+            effectiveRig,
             layout.result,
             zoomRef.current,
             showPinsRef.current && canEditParts,
             null,
           );
+
+          // Optional Onion Skinning (prev & next keyframes when paused in Timeline mode)
+          if (
+            aCtrl &&
+            aCtrl.onionSkinEnabled &&
+            isTimelinePose &&
+            !aCtrl.isPlaying &&
+            !aCtrl.isRecording
+          ) {
+            const curT = aCtrl.playheadTimeRef.current;
+            const prevT = nearestKeyframeTime(aCtrl.activeClip, curT, false);
+            const nextT = nearestKeyframeTime(aCtrl.activeClip, curT, true);
+            const drawGhost = (t: number, alpha: number) => {
+              const gPose = evaluateClipAt(aCtrl.activeClip, t);
+              const gBuilt = buildEffectiveFrameAndRigFromPose(gPose, st.rig, calRef.current);
+              const gSmooth: AnimSmoothState = {
+                lastFrame: null,
+                frozenTimeSec: t,
+                smoothHeadX: gPose.headX,
+                smoothHeadY: gPose.headY,
+                smoothRoll: gPose.headRoll,
+                smoothYaw: gPose.headYaw,
+                smoothPitch: gPose.headPitch,
+                smoothMouth: gPose.mouthOpen,
+                smoothSmile: gPose.mouthSmile,
+                smoothPucker: gPose.mouthPucker,
+                smoothBrow: gPose.browRaise,
+                smoothFurrow: gPose.browFurrow,
+                smoothBlinkL: gPose.blinkL,
+                smoothBlinkR: gPose.blinkR,
+                smoothArmL: null,
+                smoothArmR: null,
+              };
+              const gLayout = computeStageLayout(
+                cssW,
+                cssH,
+                gBuilt.rig,
+                st.images,
+                gBuilt.frame,
+                calRef.current,
+                t,
+                gSmooth,
+                false,
+                st.selectedSlot,
+                false,
+                buildOverridesForPose(aCtrl.activeClip, gPose),
+              );
+              ctx.save();
+              ctx.globalAlpha = alpha;
+              applyMatToCtx(ctx, viewZoomTransform(cssW, cssH, zoomRef.current));
+              for (const part of gLayout.result.parts) part.draw(ctx);
+              ctx.restore();
+            };
+            if (prevT !== null) drawGhost(prevT, 0.22);
+            if (nextT !== null) drawGhost(nextT, 0.16);
+          }
+
           ctx.restore();
         }
 
-        // Sync selected part's Free Transform overlay geometry (~30Hz or immediately during drag)
-        if (canEditParts && st.showStageTransformBox) {
-          const shouldSync =
-            Boolean(transformSessionRef.current) || nowMs - lastOverlaySync >= 32;
-          if (shouldSync) {
-            lastOverlaySync = nowMs;
+        // Sync selected part's Free Transform overlay + Animate-Mode IK handles + Interactive Stage Pins (~30Hz)
+        const shouldSync =
+          Boolean(transformSessionRef.current) ||
+          Boolean(ikDragRef.current) ||
+          Boolean(pinDragSessionRef.current) ||
+          nowMs - lastOverlaySync >= 32;
+        if (shouldSync) {
+          lastOverlaySync = nowMs;
+          const zXf = viewZoomTransform(cssW, cssH, zoomRef.current);
+
+          if (canEditParts && st.showStageTransformBox && !aCtrl?.isRecording) {
             const found = layout.result.parts.find((p) => p.slot === st.selectedSlot);
             if (found) {
-              const zXf = viewZoomTransform(cssW, cssH, zoomRef.current);
               const boxToView = matConcat(found.boxToStage, zXf);
               const pivotView = matApply(boxToView, found.pivotInBox);
               setActiveOverlayBox({
@@ -433,12 +868,143 @@ export function PuppetStageCanvas({
             } else {
               setActiveOverlayBox(null);
             }
+          } else if (activeOverlayBox !== null) {
+            setActiveOverlayBox(null);
           }
-        } else if (activeOverlayBox !== null) {
-          setActiveOverlayBox(null);
+
+          // Interactive Stage Pins (when Pins button is active!)
+          if (canEditParts && showPinsRef.current && !aCtrl?.isRecording) {
+            const editable: StageEditablePin[] = [];
+            for (const part of layout.result.parts) {
+              const targetSlot = part.pinSlot ?? part.slot;
+              const pins = st.rig.pinsBySlot[targetSlot];
+              if (!pins || pins.length === 0) continue;
+              const viewXf = matConcat(part.localToStage, zXf);
+              const isSelectedPart =
+                part.slot === st.selectedSlot || targetSlot === st.selectedSlot;
+              for (const pin of pins) {
+                const viewPt = matApply(viewXf, {
+                  x: pin.x * part.localW,
+                  y: pin.y * part.localH,
+                });
+                editable.push({
+                  key: `${part.slot}:${targetSlot}:${pin.id}`,
+                  partSlot: part.slot,
+                  pinSlot: targetSlot,
+                  pinId: pin.id,
+                  name: pin.name,
+                  trackedSourceLabel: pin.trackedSourceLabel,
+                  x: pin.x,
+                  y: pin.y,
+                  viewPt,
+                  isSelectedPart,
+                  isSelectedPin: isSelectedPart && st.selectedPinId === pin.id,
+                  localW: part.localW,
+                  localH: part.localH,
+                  viewXf,
+                });
+              }
+            }
+            // Sort so selected part's pins render on top
+            editable.sort((a, b) => Number(a.isSelectedPart) - Number(b.isSelectedPart));
+            setStageEditablePins(editable);
+          } else {
+            setStageEditablePins((prev) => (prev.length > 0 ? [] : prev));
+          }
+
+          // Compute Stage IK handles in Animate mode (Torso/Root + L/R Hand + L/R Foot)
+          if (
+            canEditParts &&
+            aCtrl &&
+            aCtrl.stageEditMode === "animate" &&
+            isTimelinePose &&
+            !aCtrl.isRecording
+          ) {
+            const refHeadH = cssH * effectiveRig.characterScale * 0.92 * layout.scaleDelta;
+            const refTorsoH = refHeadH * 0.9;
+            const armSpan = refTorsoH * 1.02 * effectiveRig.armLengthScale;
+            const legSpan = refTorsoH * 1.0 * effectiveRig.legLengthScale;
+            const findPivot = (slot: PuppetPartSlot): Point | null => {
+              const p = layout.result.parts.find((x) => x.slot === slot);
+              if (!p) return null;
+              return matApply(p.boxToStage, p.pivotInBox);
+            };
+            const torsoPart = layout.result.parts.find((x) => x.slot === "torso");
+            const torsoCenterStage: Point = torsoPart
+              ? matApply(torsoPart.boxToStage, {
+                  x: torsoPart.boxW * 0.5,
+                  y: torsoPart.boxH * 0.58,
+                })
+              : { x: cssW * 0.5, y: cssH * 0.48 };
+            const lSh = findPivot("leftUpperArm") ?? { x: cssW * 0.43, y: cssH * 0.42 };
+            const rSh = findPivot("rightUpperArm") ?? { x: cssW * 0.57, y: cssH * 0.42 };
+            const lWr = findPivot("leftHand") ?? { x: lSh.x - armSpan * 0.1, y: lSh.y + armSpan * 0.9 };
+            const rWr = findPivot("rightHand") ?? { x: rSh.x + armSpan * 0.1, y: rSh.y + armSpan * 0.9 };
+            const nextHandles: StageIKHandlePos[] = [
+              {
+                kind: "torsoRoot",
+                label: effectiveRig.pinFeetToGround
+                  ? "Torso / Jump IK (Feet Pinned)"
+                  : "Torso / Body Root IK",
+                color: "#fbbf24",
+                viewPt: matApply(zXf, torsoCenterStage),
+                originStage: torsoCenterStage,
+                spanStage: Math.max(40, cssH * 0.14),
+              },
+              {
+                kind: "leftHand",
+                label: "L Hand IK",
+                color: "#34d399",
+                viewPt: matApply(zXf, lWr),
+                originStage: lSh,
+                spanStage: Math.max(40, armSpan),
+              },
+              {
+                kind: "rightHand",
+                label: "R Hand IK",
+                color: "#a78bfa",
+                viewPt: matApply(zXf, rWr),
+                originStage: rSh,
+                spanStage: Math.max(40, armSpan),
+              },
+            ];
+            if (effectiveRig.showFullBodyLegs) {
+              const lHip = findPivot("leftThigh") ?? { x: cssW * 0.46, y: cssH * 0.60 };
+              const rHip = findPivot("rightThigh") ?? { x: cssW * 0.54, y: cssH * 0.60 };
+              const lAnk = findPivot("leftFoot") ?? { x: lHip.x, y: lHip.y + legSpan * 0.92 };
+              const rAnk = findPivot("rightFoot") ?? { x: rHip.x, y: rHip.y + legSpan * 0.92 };
+              nextHandles.push(
+                {
+                  kind: "leftFoot",
+                  label: "L Foot IK",
+                  color: "#fb923c",
+                  viewPt: matApply(zXf, lAnk),
+                  originStage: { x: lHip.x, y: lHip.y + legSpan * 0.92 },
+                  spanStage: Math.max(40, legSpan),
+                },
+                {
+                  kind: "rightFoot",
+                  label: "R Foot IK",
+                  color: "#f472b6",
+                  viewPt: matApply(zXf, rAnk),
+                  originStage: { x: rHip.x, y: rHip.y + legSpan * 0.92 },
+                  spanStage: Math.max(40, legSpan),
+                },
+              );
+            }
+            setIkHandles(nextHandles);
+            setGroundLineViewY(
+              effectiveRig.showFullBodyLegs && effectiveRig.pinFeetToGround
+                ? matApply(zXf, { x: cssW * 0.5, y: layout.result.groundAnkleY }).y
+                : null,
+            );
+          } else {
+            setIkHandles((prev) => (prev.length > 0 ? [] : prev));
+            setGroundLineViewY(null);
+          }
         }
 
-        // Character-Only NDI Video Output (1280x720 @ 30 FPS)
+        // Character-Only NDI Video Output (1280x720 @ 30 FPS — streams live OR timeline!)
         if (ndiEnabledRef.current && nowMs - lastNdiSendRef.current >= 33) {
           lastNdiSendRef.current = nowMs;
           if (!ndiCanvasRef.current) {
@@ -454,7 +1020,7 @@ export function PuppetStageCanvas({
             const ndiLayout = computeStageLayout(
               1280,
               720,
-              st.rig,
+              effectiveRig,
               st.images,
               activeFrame,
               calRef.current,
@@ -463,12 +1029,13 @@ export function PuppetStageCanvas({
               false,
               st.selectedSlot,
               false,
+              timelineOverrides,
             );
             drawLayoutToCanvas(
               ndiCtx,
               1280,
               720,
-              st.rig,
+              effectiveRig,
               ndiLayout.result,
               zoomRef.current,
               false,
@@ -491,6 +1058,16 @@ export function PuppetStageCanvas({
     const rect = containerRef.current?.getBoundingClientRect();
     if (!rect) return { x: 0, y: 0 };
     return { x: clientX - rect.left, y: clientY - rect.top };
+  };
+
+  const syncTimelineTrackForSlot = (slot: PuppetPartSlot) => {
+    const aCtrl = animRef.current;
+    if (!aCtrl || aCtrl.stageEditMode !== "animate") return;
+    const sub = subTrackForStageSlot(slot);
+    if (sub) {
+      aCtrl.setSelectedSubTrackID(sub.id);
+      aCtrl.expandGroup(sub.group);
+    }
   };
 
   const selectBodyPartAt = (viewPt: Point): boolean => {
@@ -518,6 +1095,7 @@ export function PuppetStageCanvas({
             if (meta) store.setSelectedCategory(meta.category);
             store.setSelectedSlot(part.slot);
             store.setShowStageTransformBox(true);
+            syncTimelineTrackForSlot(part.slot);
             return true;
           }
         }
@@ -539,6 +1117,7 @@ export function PuppetStageCanvas({
         if (meta) store.setSelectedCategory(meta.category);
         store.setSelectedSlot(part.slot);
         store.setShowStageTransformBox(true);
+        syncTimelineTrackForSlot(part.slot);
         return true;
       }
     }
@@ -590,7 +1169,10 @@ export function PuppetStageCanvas({
     store.updateRig((prev) => ({ ...prev, stageOffsetX: 0, stageOffsetY: 0 }), true);
   };
 
-  // Free Transform Handle Pointer Handlers (exact port of PuppetStudioView.swift)
+  const normalizeAnimSlot = (slot: PuppetPartSlot): PuppetPartSlot =>
+    slot === "leftHandBack" ? "leftHand" : slot === "rightHandBack" ? "rightHand" : slot;
+
+  // Free Transform Handle Pointer Handlers (Rig Setup edits base rig; Animate mode keyframes ANY body part!)
   const startTransformHandleDrag = (
     e: React.PointerEvent,
     handle: HandleKind,
@@ -602,18 +1184,43 @@ export function PuppetStageCanvas({
 
     const ptView = localPointer(e.clientX, e.clientY);
     const slot = activeOverlayBox.slot;
+    const animSlot = normalizeAnimSlot(slot);
     const rig = store.rig;
-    // Record undo snapshot at drag start
-    store.updateRig((p) => ({ ...p }), true);
+    const aCtrl = animRef.current;
+    const isAnimateKeyframe =
+      Boolean(aCtrl && aCtrl.stageEditMode === "animate") &&
+      (handle === "rotate" || handle === "moveBodyPart");
+
+    let startRot = rig.partRotationOffset[slot] ?? 0.0;
+    let startOffX = rig.partOffsetX[slot] ?? 0.0;
+    let startOffY = rig.partOffsetY[slot] ?? 0.0;
+
+    if (isAnimateKeyframe && aCtrl) {
+      aCtrl.setIsPlaying(false);
+      if (aCtrl.sourceMode === "live") aCtrl.setSourceMode("timeline");
+      const curPose = evaluateClipAt(aCtrl.activeClip, aCtrl.playheadTimeRef.current);
+      startRot =
+        animSlot === "tail"
+          ? (curPose.tailSway * 180) / Math.PI
+          : (curPose.partFkRotDeg[animSlot] ?? 0.0);
+      startOffX = curPose.partOffsetX[animSlot] ?? 0.0;
+      startOffY = curPose.partOffsetY[animSlot] ?? 0.0;
+      syncTimelineTrackForSlot(animSlot);
+    } else {
+      // Record rig undo snapshot at drag start
+      store.updateRig((p) => ({ ...p }), true);
+    }
 
     transformSessionRef.current = {
       slot,
       handle,
+      isAnimateKeyframe,
+      didPushAnimUndo: false,
       startWidth: rig.partWidthScale[slot] ?? 1.0,
       startHeight: rig.partHeightScale[slot] ?? 1.0,
-      startRotationDeg: rig.partRotationOffset[slot] ?? 0.0,
-      startOffsetX: rig.partOffsetX[slot] ?? 0.0,
-      startOffsetY: rig.partOffsetY[slot] ?? 0.0,
+      startRotationDeg: startRot,
+      startOffsetX: startOffX,
+      startOffsetY: startOffY,
       startInvViewTransform: matInvert(activeOverlayBox.boxToView),
       startBoxW: activeOverlayBox.boxW,
       startBoxH: activeOverlayBox.boxH,
@@ -636,6 +1243,8 @@ export function PuppetStageCanvas({
     e.stopPropagation();
     const ptView = localPointer(e.clientX, e.clientY);
     const shiftHeld = e.shiftKey;
+    const animSlot = normalizeAnimSlot(session.slot);
+    const partTitle = SLOT_META_BY_ID[animSlot]?.title ?? animSlot;
 
     if (session.handle === "moveBodyPart") {
       const dsX = (ptView.x - session.startDragView.x) / Math.max(0.25, zoom);
@@ -648,19 +1257,35 @@ export function PuppetStageCanvas({
       );
       const nx = session.startOffsetX + dsX / unit;
       const ny = session.startOffsetY + dsY / unit;
-      store.updateRig(
-        (p) => ({
-          ...p,
-          partOffsetX: { ...p.partOffsetX, [session.slot]: nx },
-          partOffsetY: { ...p.partOffsetY, [session.slot]: ny },
-        }),
-        false,
-      );
-      setDragHud({
-        text: `Δ ${Math.round(dsX)}, ${Math.round(dsY)} px`,
-        x: ptView.x,
-        y: ptView.y,
-      });
+      if (session.isAnimateKeyframe && animRef.current) {
+        const aCtrl = animRef.current;
+        const t = aCtrl.playheadTimeRef.current;
+        const recordUndo = !session.didPushAnimUndo;
+        session.didPushAnimUndo = true;
+        aCtrl.mutateActiveClip((clip) => {
+          setScalarKeyframe(clip, `${animSlot}.offsetX`, t, nx, "easeInOut", true);
+          setScalarKeyframe(clip, `${animSlot}.offsetY`, t, ny, "easeInOut", true);
+        }, recordUndo);
+        setDragHud({
+          text: `Key ${partTitle} Δ ${Math.round(dsX)}, ${Math.round(dsY)} px`,
+          x: ptView.x,
+          y: ptView.y,
+        });
+      } else {
+        store.updateRig(
+          (p) => ({
+            ...p,
+            partOffsetX: { ...p.partOffsetX, [session.slot]: nx },
+            partOffsetY: { ...p.partOffsetY, [session.slot]: ny },
+          }),
+          false,
+        );
+        setDragHud({
+          text: `Δ ${Math.round(dsX)}, ${Math.round(dsY)} px`,
+          x: ptView.x,
+          y: ptView.y,
+        });
+      }
     } else if (session.handle === "rotate") {
       const curAng = Math.atan2(
         ptView.y - session.startPivotView.y,
@@ -672,18 +1297,37 @@ export function PuppetStageCanvas({
       while (newDeg > 180) newDeg -= 360;
       while (newDeg < -180) newDeg += 360;
       if (shiftHeld) newDeg = Math.round(newDeg / 15) * 15;
-      store.updateRig(
-        (p) => ({
-          ...p,
-          partRotationOffset: { ...p.partRotationOffset, [session.slot]: newDeg },
-        }),
-        false,
-      );
-      setDragHud({
-        text: `${newDeg >= 0 ? "+" : ""}${newDeg.toFixed(1)}°`,
-        x: ptView.x,
-        y: ptView.y,
-      });
+      if (session.isAnimateKeyframe && animRef.current) {
+        const aCtrl = animRef.current;
+        const t = aCtrl.playheadTimeRef.current;
+        const recordUndo = !session.didPushAnimUndo;
+        session.didPushAnimUndo = true;
+        aCtrl.mutateActiveClip((clip) => {
+          if (animSlot === "tail") {
+            setScalarKeyframe(clip, CH.tailSway, t, (newDeg * Math.PI) / 180, "easeInOut", true);
+          } else {
+            setScalarKeyframe(clip, `${animSlot}.fkRot`, t, newDeg, "easeInOut", true);
+          }
+        }, recordUndo);
+        setDragHud({
+          text: `Key ${partTitle} ${newDeg >= 0 ? "+" : ""}${newDeg.toFixed(1)}°`,
+          x: ptView.x,
+          y: ptView.y,
+        });
+      } else {
+        store.updateRig(
+          (p) => ({
+            ...p,
+            partRotationOffset: { ...p.partRotationOffset, [session.slot]: newDeg },
+          }),
+          false,
+        );
+        setDragHud({
+          text: `${newDeg >= 0 ? "+" : ""}${newDeg.toFixed(1)}°`,
+          x: ptView.x,
+          y: ptView.y,
+        });
+      }
     } else {
       const localPt = matApply(session.startInvViewTransform, ptView);
       const startLocal = handleLocalPoint(
@@ -787,51 +1431,199 @@ export function PuppetStageCanvas({
       {!cleanFeed && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/50 bg-[#12161e] px-3 py-2 text-xs">
           <div className="flex flex-wrap items-center gap-1.5">
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-white/8 px-2.5 py-1 font-medium text-foreground">
-              <PersonStanding className="h-3.5 w-3.5 text-cyan-400" />
-              <span className="max-w-[150px] truncate">{store.rig.characterName}</span>
-            </span>
+            {/* Clickable Character Menu (File Ops = Emerald Green) */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setCharMenuOpen((v) => !v);
+                  setPoseMenuOpen(false);
+                  setIkMenuOpen(false);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-1 font-semibold text-emerald-200 transition hover:bg-emerald-500/25"
+                title="Click to load, switch, save, or create a character"
+              >
+                <PersonStanding className="h-3.5 w-3.5 text-emerald-400" />
+                <span className="max-w-[150px] truncate">{store.rig.characterName}</span>
+                <ChevronDown className="h-3 w-3 opacity-70" />
+              </button>
+              {charMenuOpen && (
+                <div className="absolute left-0 top-full z-50 mt-1 w-52 rounded-xl border border-white/15 bg-[#161b26] p-1.5 text-xs shadow-2xl">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCharMenuOpen(false);
+                      onOpenLoadRig();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-emerald-200 hover:bg-emerald-500/20"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5 text-emerald-400" />
+                    Load Character (.puppet.json)…
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCharMenuOpen(false);
+                      onOpenNewRig();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-emerald-200 hover:bg-emerald-500/20"
+                  >
+                    <FilePlus2 className="h-3.5 w-3.5 text-emerald-400" />
+                    New Puppet…
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCharMenuOpen(false);
+                      store.exportCharacterPackage(true);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-emerald-200 hover:bg-emerald-500/20"
+                  >
+                    <Save className="h-3.5 w-3.5 text-emerald-400" />
+                    Save Character Package…
+                  </button>
+                  <div className="my-1 h-px bg-white/10" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCharMenuOpen(false);
+                      store.resetToDemoHuman();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-slate-300 hover:bg-white/10"
+                  >
+                    <UserRound className="h-3.5 w-3.5 text-slate-400" />
+                    Reset to Default Human
+                  </button>
+                </div>
+              )}
+            </div>
 
+            {/* Unambiguous Calibrate Action Button (Rigging = Cyan/Teal) */}
             <button
               type="button"
               onClick={onCalibrateNow}
-              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-medium transition ${
+              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-semibold transition ${
                 calibration.calibrated
-                  ? "bg-cyan-500/20 text-cyan-300 hover:bg-cyan-500/30"
-                  : "bg-amber-500/80 text-black hover:bg-amber-400"
+                  ? "border-cyan-500/40 bg-cyan-500/15 text-cyan-200 hover:bg-cyan-500/25"
+                  : "border-cyan-400 bg-cyan-500 text-black hover:bg-cyan-400"
               }`}
-              title="Calibrate neutral face & body baseline now"
+              title={
+                calibration.calibrated
+                  ? "Baseline calibrated — click to re-calibrate neutral face & body now"
+                  : "Calibrate neutral face & body baseline now"
+              }
             >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  calibration.calibrated ? "bg-emerald-400" : "bg-amber-300"
+                }`}
+              />
               <Crosshair className="h-3 w-3" />
-              {calibration.calibrated ? "Calibrated" : "Calibrate"}
+              {calibration.calibrated ? "Re-calibrate" : "Calibrate"}
             </button>
 
-            <button
-              type="button"
-              onClick={onStartCountdown}
-              className="inline-flex items-center gap-1 rounded-full bg-white/10 px-2.5 py-1 font-medium text-sky-300 transition hover:bg-white/15"
-              title="3-second countdown for neutral A-Pose calibration"
-            >
-              <Timer className="h-3 w-3" />
-              {countdownSeconds !== null ? `${countdownSeconds}s…` : "3s Pose"}
-            </button>
-
-            {/* Fixed-width viseme pill */}
-            <span className="inline-flex w-[144px] items-center justify-center rounded-full bg-black/50 px-2.5 py-1 font-mono text-[11px] font-semibold text-amber-400">
-              {VISEME_LABELS[viseme]}
-            </span>
+            {/* Hands-Free Pose Countdown Button + 5s / 10s / 15s Selector (Rigging = Cyan/Teal) */}
+            <div className="relative inline-flex items-center rounded-md border border-cyan-500/35 bg-cyan-500/12">
+              <button
+                type="button"
+                onClick={onStartCountdown}
+                className={`inline-flex items-center gap-1 rounded-l-md px-2 py-1 font-mono text-[11px] font-semibold transition ${
+                  countdownSeconds !== null
+                    ? "bg-cyan-500 text-black"
+                    : "text-cyan-200 hover:bg-cyan-500/20"
+                }`}
+                title={`${poseCountdownDuration}-second countdown to step back and adjust neutral A-Pose`}
+              >
+                <Timer className="h-3 w-3" />
+                {countdownSeconds !== null ? `${countdownSeconds}s…` : `${poseCountdownDuration}s Pose`}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setPoseMenuOpen((v) => !v);
+                  setCharMenuOpen(false);
+                  setIkMenuOpen(false);
+                }}
+                className="border-l border-cyan-500/30 px-1.5 py-1 text-cyan-300 hover:bg-cyan-500/20"
+                title="Choose pose countdown duration (5s / 10s / 15s)"
+              >
+                <ChevronDown className="h-3 w-3" />
+              </button>
+              {poseMenuOpen && (
+                <div className="absolute left-0 top-full z-50 mt-1 w-32 rounded-lg border border-white/15 bg-[#161b26] p-1 text-xs shadow-2xl">
+                  {[5, 10, 15].map((sec) => (
+                    <button
+                      key={sec}
+                      type="button"
+                      onClick={() => {
+                        onChangePoseCountdownDuration(sec);
+                        setPoseMenuOpen(false);
+                      }}
+                      className={`block w-full rounded px-2.5 py-1 text-left transition ${
+                        poseCountdownDuration === sec
+                          ? "bg-cyan-500/25 font-semibold text-cyan-200"
+                          : "text-slate-300 hover:bg-white/10"
+                      }`}
+                    >
+                      {poseCountdownDuration === sec ? `✓ ${sec} seconds` : `${sec} seconds`}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
-            {/* Hierarchical FK/IK Follow Chain Switch (matches macOS Native "IK M+R") */}
+            {/* Rig Setup (Teal — resumes live tracking!) vs Animate (Violet — IK keying) */}
+            {canEditParts && anim && (
+              <div className="inline-flex items-center rounded-md bg-black/45 p-0.5 text-[10.5px]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    anim.setStageEditMode("rigSetup");
+                    anim.setIsPlaying(false);
+                    anim.setSourceMode("live");
+                  }}
+                  className={`rounded px-2 py-0.5 font-semibold transition ${
+                    anim.stageEditMode === "rigSetup"
+                      ? "bg-cyan-500 text-black"
+                      : "text-slate-400 hover:text-white"
+                  }`}
+                  title="Edit character rig proportions and return to Live tracking"
+                >
+                  Rig Setup
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    anim.setStageEditMode("animate");
+                    if (anim.sourceMode === "live") anim.setSourceMode("timeline");
+                  }}
+                  className={`rounded px-2 py-0.5 font-semibold transition ${
+                    anim.stageEditMode === "animate"
+                      ? "bg-violet-500 text-white"
+                      : "text-slate-400 hover:text-white"
+                  }`}
+                  title="Pose limbs via IK target handles and insert keyframes on the timeline"
+                >
+                  Animate
+                </button>
+              </div>
+            )}
+
+            {/* Hierarchical FK/IK Follow Chain Switch (Rigging = Cyan/Teal) */}
             {canEditParts && (
               <div className="relative">
                 <button
                   type="button"
-                  onClick={() => setIkMenuOpen((v) => !v)}
-                  className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-mono text-[11px] font-semibold transition ${
+                  onClick={() => {
+                    setIkMenuOpen((v) => !v);
+                    setCharMenuOpen(false);
+                    setPoseMenuOpen(false);
+                  }}
+                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-mono text-[11px] font-semibold transition ${
                     anyIk
-                      ? "bg-teal-500/25 text-teal-300 hover:bg-teal-500/35"
+                      ? "bg-cyan-500/20 text-cyan-200 hover:bg-cyan-500/30"
                       : "bg-white/8 text-muted-foreground hover:bg-white/15"
                   }`}
                   title="Hierarchical Bone Chain: choose whether child limbs follow parent Move & Rotate"
@@ -922,7 +1714,7 @@ export function PuppetStageCanvas({
             <div className="inline-flex items-center rounded-md border border-white/10 bg-black/30">
               <button
                 type="button"
-                onClick={() => setZoom((z) => clamp(Number((z - 0.15).toFixed(2)), 0.4, 3.0))}
+                onClick={() => setZoom((z) => clamp(Number((z - 0.15).toFixed(2)), 0.4, 5.0))}
                 className="px-1.5 py-1 text-muted-foreground hover:text-foreground"
                 title="Zoom Out"
               >
@@ -938,9 +1730,9 @@ export function PuppetStageCanvas({
               </button>
               <button
                 type="button"
-                onClick={() => setZoom((z) => clamp(Number((z + 0.15).toFixed(2)), 0.4, 3.0))}
+                onClick={() => setZoom((z) => clamp(Number((z + 0.15).toFixed(2)), 0.4, 5.0))}
                 className="px-1.5 py-1 text-muted-foreground hover:text-foreground"
-                title="Zoom In"
+                title="Zoom In (or scroll mouse wheel on stage)"
               >
                 <ZoomIn className="h-3 w-3" />
               </button>
@@ -970,7 +1762,7 @@ export function PuppetStageCanvas({
               }
               className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium transition ${
                 store.rig.showFullBodyLegs
-                  ? "bg-blue-600 text-white"
+                  ? "bg-cyan-500/25 text-cyan-200 ring-1 ring-cyan-400/40 hover:bg-cyan-500/35"
                   : "bg-white/8 text-muted-foreground hover:bg-white/15"
               }`}
               title="Toggle full-body legs"
@@ -978,18 +1770,40 @@ export function PuppetStageCanvas({
               Full Body
             </button>
 
+            {store.rig.showFullBodyLegs && (
+              <button
+                type="button"
+                onClick={() =>
+                  store.updateRig(
+                    (p) => ({ ...p, pinFeetToGround: !p.pinFeetToGround }),
+                    true,
+                  )
+                }
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-semibold transition ${
+                  store.rig.pinFeetToGround
+                    ? "bg-cyan-500 text-black hover:bg-cyan-400"
+                    : "bg-white/8 text-muted-foreground hover:bg-white/15 hover:text-foreground"
+                }`}
+                title="Pin Feet to Ground: feet stay planted when moving torso for squats, hip sways & jumps (feet lift off automatically when jumping above leg reach)"
+              >
+                <Anchor className="h-3 w-3" />
+                {!compact && "Pin Feet"}
+              </button>
+            )}
+
             {canEditParts && (
               <button
                 type="button"
                 onClick={() => setShowPins((s) => !s)}
-                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium transition ${
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-semibold transition ${
                   showPins
-                    ? "bg-amber-500 text-black"
-                    : "bg-white/8 text-muted-foreground hover:bg-white/15"
+                    ? "bg-cyan-500 text-black hover:bg-cyan-400"
+                    : "bg-white/8 text-muted-foreground hover:bg-white/15 hover:text-foreground"
                 }`}
-                title="Show rigging joint pins on stage"
+                title="Show & edit rig joint pins directly on the main stage (drag pins to move, double-click to reset)"
               >
                 <Pin className="h-3 w-3" />
+                {!compact && (showPins ? "Edit Pins" : "Pins")}
               </button>
             )}
 
@@ -1037,13 +1851,14 @@ export function PuppetStageCanvas({
           className={`h-full w-full ${canEditParts ? "cursor-crosshair" : "cursor-grab"}`}
         />
 
-        {/* Photoshop-Style On-Stage Free Transform Box (Move, 8 Resize Handles, Rotate Lollipop) */}
+        {/* On-Stage Free Transform Box (Cyan = Rig Setup Move/Resize/Rotate | Violet = Animate Keyframe Pose Move/Rotate) */}
         {canEditParts && store.showStageTransformBox && activeOverlayBox && (
           <FreeTransformOverlaySVG
             box={activeOverlayBox}
             stageW={stageSize.w}
             stageH={stageSize.h}
             layerIndex={store.rig.layerStack.indexOf(activeOverlayBox.slot)}
+            isAnimateMode={Boolean(anim && anim.stageEditMode === "animate")}
             activeHandle={activeDragHandle}
             dragHud={dragHud}
             onStartHandle={startTransformHandleDrag}
@@ -1068,6 +1883,31 @@ export function PuppetStageCanvas({
             className="absolute z-40 w-48 rounded-xl border border-white/15 bg-[#151923]/95 p-1.5 text-xs text-foreground shadow-2xl backdrop-blur"
             onClick={(e) => e.stopPropagation()}
           >
+            {anim && anim.stageEditMode === "animate" && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const animSlot = normalizeAnimSlot(contextMenu.slot);
+                    const t = anim.playheadTimeRef.current;
+                    anim.mutateActiveClip((clip) => {
+                      if (animSlot === "tail") {
+                        setScalarKeyframe(clip, CH.tailSway, t, 0, "easeInOut", true);
+                      } else {
+                        setScalarKeyframe(clip, `${animSlot}.fkRot`, t, 0, "easeInOut", true);
+                      }
+                      setScalarKeyframe(clip, `${animSlot}.offsetX`, t, 0, "easeInOut", true);
+                      setScalarKeyframe(clip, `${animSlot}.offsetY`, t, 0, "easeInOut", true);
+                    }, true);
+                    setContextMenu(null);
+                  }}
+                  className="block w-full rounded px-2.5 py-1 text-left text-[11px] font-semibold text-violet-300 hover:bg-violet-500/25 hover:text-violet-100"
+                >
+                  Reset Animated Pose (Key 0)
+                </button>
+                <div className="my-1 border-t border-white/10" />
+              </>
+            )}
             <ContextBtn
               label="Bring Forward"
               onClick={() => {
@@ -1174,6 +2014,286 @@ export function PuppetStageCanvas({
           </div>
         )}
 
+        {/* Interactive On-Stage IK Target Rings in Animate Mode (Torso/Jump + L/R Hand + L/R Foot IK) */}
+        {!cleanFeed && anim && ikHandles.length > 0 && (
+          <div className="pointer-events-none absolute inset-0 z-20">
+            {/* Subtle Floor Reference Guide when Pin Feet is active in Animate Mode */}
+            {groundLineViewY !== null && (
+              <div
+                style={{ top: groundLineViewY }}
+                className={`pointer-events-none absolute left-4 right-4 border-t border-dashed transition-opacity ${
+                  activeIkDrag === "torsoRoot" ||
+                  activeIkDrag === "leftFoot" ||
+                  activeIkDrag === "rightFoot"
+                    ? "border-cyan-400/75 opacity-100"
+                    : "border-cyan-400/30 opacity-65"
+                }`}
+              >
+                <span className="absolute right-1 -top-4 rounded bg-black/65 px-1.5 py-0.5 font-mono text-[9px] text-cyan-300">
+                  Floor (Feet Pinned)
+                </span>
+              </div>
+            )}
+
+            {ikHandles.map((h) => {
+              const isDragging = activeIkDrag === h.kind;
+              const isTorso = h.kind === "torsoRoot";
+              return (
+                <div
+                  key={h.kind}
+                  style={{
+                    left: h.viewPt.x,
+                    top: h.viewPt.y,
+                    borderColor: isDragging ? "#fde047" : h.color,
+                    backgroundColor: isDragging ? h.color : `${h.color}33`,
+                  }}
+                  title={
+                    isTorso
+                      ? `Drag ${h.label} down to squat, sideways to sway, or UP to jump! Double-click to reset to standing.`
+                      : `Drag ${h.label} to pose whole limb & auto-keyframe at playhead`
+                  }
+                  onDoubleClick={(e) => {
+                    if (!isTorso || !anim) return;
+                    e.stopPropagation();
+                    const t = anim.playheadTimeRef.current;
+                    anim.mutateActiveClip((clip) => {
+                      setScalarKeyframe(clip, CH.rootX, t, 0, "easeInOut", true);
+                      setScalarKeyframe(clip, CH.rootY, t, 0, "easeInOut", true);
+                    }, true);
+                  }}
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                    setActiveIkDrag(h.kind);
+                    const pt = localPointer(e.clientX, e.clientY);
+                    const invZ = matInvert(viewZoomTransform(stageSize.w, stageSize.h, zoom));
+                    const stagePt = matApply(invZ, pt);
+                    const curPose = evaluateClipAt(
+                      anim.activeClip,
+                      anim.playheadTimeRef.current,
+                    );
+                    ikDragRef.current = {
+                      kind: h.kind,
+                      originStage: h.originStage,
+                      spanStage: h.spanStage,
+                      startStagePt: stagePt,
+                      startRootX: curPose.rootX,
+                      startRootY: curPose.rootY,
+                      didPushUndo: false,
+                    };
+                  }}
+                  onPointerMove={(e) => {
+                    const drag = ikDragRef.current;
+                    if (!drag || drag.kind !== h.kind || !anim) return;
+                    e.stopPropagation();
+                    const pt = localPointer(e.clientX, e.clientY);
+                    const invZ = matInvert(viewZoomTransform(stageSize.w, stageSize.h, zoom));
+                    const stagePt = matApply(invZ, pt);
+                    const t = anim.playheadTimeRef.current;
+                    const recordUndo = !drag.didPushUndo;
+                    drag.didPushUndo = true;
+
+                    if (drag.kind === "torsoRoot") {
+                      const dxStage = stagePt.x - drag.startStagePt.x;
+                      const dyStage = stagePt.y - drag.startStagePt.y;
+                      const unitX = Math.max(24, stageSize.w * 0.16);
+                      const unitY = Math.max(24, stageSize.h * 0.14);
+                      const nextRootX = clamp(drag.startRootX + dxStage / unitX, -4.5, 4.5);
+                      const nextRootY = clamp(drag.startRootY + dyStage / unitY, -4.5, 4.5);
+                      anim.mutateActiveClip((clip) => {
+                        setScalarKeyframe(clip, CH.rootX, t, nextRootX, "easeInOut", true);
+                        setScalarKeyframe(clip, CH.rootY, t, nextRootY, "easeInOut", true);
+                      }, recordUndo);
+                      const liftPx = Math.round(-nextRootY * unitY);
+                      const label =
+                        liftPx > 6
+                          ? `Jump +${liftPx}px`
+                          : liftPx < -6
+                            ? `Squat ${liftPx}px`
+                            : `Body ${Math.round(nextRootX * unitX)}px`;
+                      setDragHud({ text: label, x: pt.x, y: pt.y });
+                      return;
+                    }
+
+                    const ikX = clamp(
+                      (stagePt.x - drag.originStage.x) / drag.spanStage,
+                      -1.35,
+                      1.35,
+                    );
+                    const ikY = clamp(
+                      (stagePt.y - drag.originStage.y) / drag.spanStage,
+                      -1.35,
+                      1.35,
+                    );
+                    // Compute natural 2-bone elbow -> wrist forearm direction so hand/paw rotates along the IK chain!
+                    const isLeft = drag.kind === "leftHand" || drag.kind === "leftFoot";
+                    const distNorm = Math.max(0.05, Math.hypot(ikX, ikY));
+                    const clampedD = Math.min(0.98, distNorm);
+                    const baseAng = Math.atan2(ikY, ikX);
+                    const bend = Math.acos(clamp(clampedD, -1, 1));
+                    const outSign = isLeft ? -1 : 1;
+                    // Pick anatomical outward/downward elbow bend
+                    const elPlus = { x: Math.cos(baseAng + bend) * 0.51, y: Math.sin(baseAng + bend) * 0.51 };
+                    const elMinus = { x: Math.cos(baseAng - bend) * 0.51, y: Math.sin(baseAng - bend) * 0.51 };
+                    const mid = { x: ikX * 0.5, y: ikY * 0.5 };
+                    const dotPlus = (elPlus.x - mid.x) * (outSign * 0.68) + (elPlus.y - mid.y);
+                    const dotMinus = (elMinus.x - mid.x) * (outSign * 0.68) + (elMinus.y - mid.y);
+                    const chosenElbow = dotPlus >= dotMinus ? elPlus : elMinus;
+                    const foreAngle = Math.atan2(ikY - chosenElbow.y, ikX - chosenElbow.x) + Math.PI * 0.5;
+
+                    anim.mutateActiveClip((clip) => {
+                      if (drag.kind === "leftHand") {
+                        setScalarKeyframe(clip, CH.armLIkX, t, ikX, "easeInOut", true);
+                        setScalarKeyframe(clip, CH.armLIkY, t, ikY, "easeInOut", true);
+                        setScalarKeyframe(clip, CH.armLWristRot, t, foreAngle, "easeInOut", true);
+                      } else if (drag.kind === "rightHand") {
+                        setScalarKeyframe(clip, CH.armRIkX, t, ikX, "easeInOut", true);
+                        setScalarKeyframe(clip, CH.armRIkY, t, ikY, "easeInOut", true);
+                        setScalarKeyframe(clip, CH.armRWristRot, t, foreAngle, "easeInOut", true);
+                      } else if (drag.kind === "leftFoot") {
+                        setScalarKeyframe(clip, CH.legLIkX, t, ikX, "easeInOut", true);
+                        setScalarKeyframe(clip, CH.legLIkY, t, ikY, "easeInOut", true);
+                        setScalarKeyframe(clip, CH.legLFootTilt, t, clamp(ikX * 0.25, -0.35, 0.35), "easeInOut", true);
+                      } else if (drag.kind === "rightFoot") {
+                        setScalarKeyframe(clip, CH.legRIkX, t, ikX, "easeInOut", true);
+                        setScalarKeyframe(clip, CH.legRIkY, t, ikY, "easeInOut", true);
+                        setScalarKeyframe(clip, CH.legRFootTilt, t, clamp(ikX * 0.25, -0.35, 0.35), "easeInOut", true);
+                      }
+                    }, recordUndo);
+                  }}
+                  onPointerUp={(e) => {
+                    e.stopPropagation();
+                    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                      e.currentTarget.releasePointerCapture(e.pointerId);
+                    }
+                    ikDragRef.current = null;
+                    setActiveIkDrag(null);
+                    setDragHud(null);
+                  }}
+                  className={`pointer-events-auto absolute flex -translate-x-1/2 -translate-y-1/2 cursor-grab items-center justify-center border-2 shadow-lg transition-transform hover:scale-125 active:cursor-grabbing ${
+                    isTorso ? "h-7 w-7 rounded-lg" : "h-5 w-5 rounded-full"
+                  }`}
+                >
+                  {isTorso ? (
+                    <Move className="h-3.5 w-3.5 text-white drop-shadow" />
+                  ) : (
+                    <span className="h-1.5 w-1.5 rounded-full bg-white" />
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Interactive On-Stage Rig Pin Editor (active when Pins button is ON!) */}
+        {!cleanFeed && canEditParts && showPins && stageEditablePins.length > 0 && (
+          <div className="pointer-events-none absolute inset-0 z-30">
+            {stageEditablePins.map((pinItem) => {
+              const isDraggingThis = activeStagePinKey === pinItem.key;
+              const slotTitle = SLOT_META_BY_ID[pinItem.pinSlot]?.title ?? pinItem.pinSlot;
+              return (
+                <div
+                  key={pinItem.key}
+                  style={{
+                    left: pinItem.viewPt.x,
+                    top: pinItem.viewPt.y,
+                  }}
+                  title={`${slotTitle} · ${pinItem.name} (${Math.round(pinItem.x * 100)}%, ${Math.round(pinItem.y * 100)}%) — Drag to move · Double-click to reset`}
+                  onPointerDown={(e) => {
+                    if (e.button !== 0) return;
+                    e.stopPropagation();
+                    setContextMenu(null);
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                    const meta = SLOT_META_BY_ID[pinItem.pinSlot];
+                    if (meta) store.setSelectedCategory(meta.category);
+                    store.setSelectedSlot(pinItem.pinSlot);
+                    store.setSelectedPinId(pinItem.pinId);
+                    // Record undo snapshot once at drag start
+                    store.updateRig((p) => ({ ...p }), true);
+                    pinDragSessionRef.current = {
+                      key: pinItem.key,
+                      pinSlot: pinItem.pinSlot,
+                      pinId: pinItem.pinId,
+                      name: pinItem.name,
+                      startInvViewXf: matInvert(pinItem.viewXf),
+                      localW: pinItem.localW,
+                      localH: pinItem.localH,
+                    };
+                    setActiveStagePinKey(pinItem.key);
+                  }}
+                  onPointerMove={(e) => {
+                    const drag = pinDragSessionRef.current;
+                    if (!drag || drag.key !== pinItem.key) return;
+                    e.stopPropagation();
+                    const pt = localPointer(e.clientX, e.clientY);
+                    const localPt = matApply(drag.startInvViewXf, pt);
+                    const u = clamp(localPt.x / Math.max(1, drag.localW), 0.01, 0.99);
+                    const v = clamp(localPt.y / Math.max(1, drag.localH), 0.01, 0.99);
+                    store.updatePin(drag.pinSlot, drag.pinId, u, v);
+                    const title = SLOT_META_BY_ID[drag.pinSlot]?.title ?? drag.pinSlot;
+                    setDragHud({
+                      text: `${title} · ${drag.name} (${(u * 100).toFixed(1)}%, ${(v * 100).toFixed(1)}%)`,
+                      x: pt.x,
+                      y: pt.y,
+                    });
+                  }}
+                  onPointerUp={(e) => {
+                    if (pinDragSessionRef.current?.key !== pinItem.key) return;
+                    e.stopPropagation();
+                    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                      e.currentTarget.releasePointerCapture(e.pointerId);
+                    }
+                    pinDragSessionRef.current = null;
+                    setActiveStagePinKey(null);
+                    setDragHud(null);
+                  }}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    store.resetSinglePin(pinItem.pinSlot, pinItem.pinId);
+                  }}
+                  className={`pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 cursor-move rounded-full border-2 shadow-md transition-transform ${
+                    isDraggingThis || pinItem.isSelectedPin
+                      ? "z-30 h-4 w-4 scale-125 border-white bg-amber-400 ring-2 ring-black/60"
+                      : pinItem.isSelectedPart
+                        ? "z-20 h-3.5 w-3.5 border-black bg-cyan-400 hover:scale-125"
+                        : "z-10 h-2.5 w-2.5 border-black/80 bg-cyan-300/70 opacity-65 hover:scale-150 hover:opacity-100"
+                  }`}
+                >
+                  {pinItem.isSelectedPart && (
+                    <span
+                      className={`pointer-events-none absolute left-1/2 top-full mt-1 -translate-x-1/2 whitespace-nowrap rounded px-1.5 py-0.5 text-[9.5px] font-medium shadow ${
+                        isDraggingThis || pinItem.isSelectedPin
+                          ? "bg-amber-400 text-black font-semibold"
+                          : "bg-black/80 text-cyan-100 border border-cyan-400/35"
+                      }`}
+                    >
+                      {pinItem.name}
+                    </span>
+                  )}
+                </div>
+              );
+            })}
+
+            {/* Unobtrusive Stage Pin Mode Guide */}
+            <div className="pointer-events-none absolute bottom-2.5 left-2.5 rounded-lg border border-cyan-400/35 bg-black/75 px-2.5 py-1 text-[10px] text-cyan-200 backdrop-blur">
+              <span className="font-semibold text-cyan-300">Pin Edit Mode</span> · Drag pins directly on stage · Double-click pin to reset · Scroll to zoom
+            </div>
+          </div>
+        )}
+
+        {/* Floating Drag HUD (when dragging IK or Stage Pins without Transform Box) */}
+        {dragHud && !activeDragHandle && (
+          <div
+            style={{
+              left: clamp(dragHud.x + 14, 12, Math.max(12, stageSize.w - 220)),
+              top: clamp(dragHud.y - 30, 8, Math.max(8, stageSize.h - 32)),
+            }}
+            className="pointer-events-none absolute z-50 rounded-md border border-cyan-400/40 bg-black/85 px-2 py-1 font-mono text-[10.5px] font-semibold text-white shadow-xl"
+          >
+            {dragHud.text}
+          </div>
+        )}
+
         {/* Countdown Overlay */}
         {countdownSeconds !== null && (
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/25 backdrop-blur-[1px]">
@@ -1209,6 +2329,7 @@ function FreeTransformOverlaySVG({
   stageW,
   stageH,
   layerIndex,
+  isAnimateMode = false,
   activeHandle,
   dragHud,
   onStartHandle,
@@ -1226,6 +2347,7 @@ function FreeTransformOverlaySVG({
   stageW: number;
   stageH: number;
   layerIndex: number;
+  isAnimateMode?: boolean;
   activeHandle: HandleKind | null;
   dragHud: { text: string; x: number; y: number } | null;
   onStartHandle: (e: React.PointerEvent, handle: HandleKind) => void;
@@ -1267,16 +2389,23 @@ function FreeTransformOverlaySVG({
   const chipX = clamp((bl.x + br.x) * 0.5, 60, stageW - 60);
   const chipY = clamp(Math.max(bl.y, br.y) + 16, 28, stageH - 16);
   const title = SLOT_META_BY_ID[box.slot]?.title ?? box.slot;
+  const strokeColor = isAnimateMode
+    ? "rgba(167, 139, 250, 0.92)"
+    : "rgba(34, 211, 238, 0.92)";
+  const fillColor = isAnimateMode
+    ? "rgba(139, 92, 246, 0.05)"
+    : "rgba(34, 211, 238, 0.03)";
 
   return (
-    <div className="pointer-events-none absolute inset-0 z-20">
+    <div className="pointer-events-none absolute inset-0 z-10">
       <svg className="h-full w-full overflow-visible">
         {/* Draggable interior quad */}
         <polygon
           points={`${tl.x},${tl.y} ${tr.x},${tr.y} ${br.x},${br.y} ${bl.x},${bl.y}`}
-          fill="rgba(34, 211, 238, 0.03)"
-          stroke="rgba(34, 211, 238, 0.92)"
+          fill={fillColor}
+          stroke={strokeColor}
           strokeWidth={1.5}
+          strokeDasharray={isAnimateMode ? "5 3" : undefined}
           className="pointer-events-auto cursor-move"
           onPointerDown={(e) => onStartHandle(e, "moveBodyPart")}
           onPointerMove={onMoveHandle}
@@ -1290,7 +2419,7 @@ function FreeTransformOverlaySVG({
           y1={tm.y}
           x2={rotHandle.x}
           y2={rotHandle.y}
-          stroke="rgba(34, 211, 238, 0.9)"
+          stroke={strokeColor}
           strokeWidth={1.5}
         />
 
@@ -1302,60 +2431,75 @@ function FreeTransformOverlaySVG({
           <line x1={0} y1={-7} x2={0} y2={7} stroke="#facc15" strokeWidth={1.2} />
         </g>
 
-        {/* 8 Resize Handles */}
-        {handles.map((hItem) => {
-          const active = activeHandle === hItem.kind;
-          return (
-            <g
-              key={hItem.kind}
-              transform={`translate(${hItem.pos.x}, ${hItem.pos.y})`}
-              className="pointer-events-auto cursor-nwse-resize"
-              onPointerDown={(e) => onStartHandle(e, hItem.kind)}
-              onPointerMove={onMoveHandle}
-              onPointerUp={onEndHandle}
-            >
-              <rect x={-10} y={-10} width={20} height={20} fill="transparent" />
-              <rect
-                x={-4}
-                y={-4}
-                width={8}
-                height={8}
-                rx={1.5}
-                fill={active ? "#facc15" : "#ffffff"}
-                stroke="#000000"
-                strokeWidth={1.2}
-              />
-            </g>
-          );
-        })}
+        {/* 8 Resize Handles (shown only in Rig Setup mode so Animate mode never accidentally stretches base proportions) */}
+        {!isAnimateMode &&
+          handles.map((hItem) => {
+            const active = activeHandle === hItem.kind;
+            return (
+              <g
+                key={hItem.kind}
+                transform={`translate(${hItem.pos.x}, ${hItem.pos.y})`}
+                className="pointer-events-auto cursor-nwse-resize"
+                onPointerDown={(e) => onStartHandle(e, hItem.kind)}
+                onPointerMove={onMoveHandle}
+                onPointerUp={onEndHandle}
+              >
+                <rect x={-10} y={-10} width={20} height={20} fill="transparent" />
+                <rect
+                  x={-4}
+                  y={-4}
+                  width={8}
+                  height={8}
+                  rx={1.5}
+                  fill={active ? "#facc15" : "#ffffff"}
+                  stroke="#000000"
+                  strokeWidth={1.2}
+                />
+              </g>
+            );
+          })}
       </svg>
 
       {/* Rotation Lollipop Handle */}
       <div
         style={{ left: rotHandle.x, top: rotHandle.y }}
         className="pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 cursor-grab p-1.5"
-        title="Drag to rotate around joint pivot (Hold Shift to snap 15°)"
+        title={
+          isAnimateMode
+            ? `Drag to rotate & keyframe ${title} around its joint pivot (Hold Shift to snap 15°)`
+            : "Drag to rotate around joint pivot (Hold Shift to snap 15°)"
+        }
         onPointerDown={(e) => onStartHandle(e, "rotate")}
         onPointerMove={onMoveHandle}
         onPointerUp={onEndHandle}
       >
         <div
-          className={`flex h-3.5 w-3.5 items-center justify-center rounded-full border border-black shadow ${
-            activeHandle === "rotate" ? "bg-yellow-400" : "bg-cyan-400"
+          className={`flex h-4 w-4 items-center justify-center rounded-full border border-black shadow ${
+            activeHandle === "rotate"
+              ? "bg-yellow-400"
+              : isAnimateMode
+                ? "bg-violet-400"
+                : "bg-cyan-400"
           }`}
         >
-          <RotateCw className="h-2 w-2 text-black" />
+          <RotateCw className="h-2.5 w-2.5 text-black" />
         </div>
       </div>
 
       {/* Selected Part Label Chip */}
       <div
         style={{ left: chipX, top: chipY }}
-        className="absolute -translate-x-1/2 -translate-y-1/2 rounded-full border border-cyan-400/70 bg-black/80 px-2 py-0.5 text-[10px] font-semibold text-white shadow"
+        className={`absolute -translate-x-1/2 -translate-y-1/2 whitespace-nowrap rounded-full border bg-black/80 px-2 py-0.5 text-[10px] font-semibold text-white shadow ${
+          isAnimateMode ? "border-violet-400/80" : "border-cyan-400/70"
+        }`}
       >
         {title}{" "}
-        {layerIndex >= 0 && (
-          <span className="font-mono text-[9px] text-cyan-300">#{layerIndex + 1}</span>
+        {isAnimateMode ? (
+          <span className="font-mono text-[9px] text-violet-300">· Keyframe Pose</span>
+        ) : (
+          layerIndex >= 0 && (
+            <span className="font-mono text-[9px] text-cyan-300">#{layerIndex + 1}</span>
+          )
         )}
       </div>
 
@@ -1688,6 +2832,7 @@ function buildLimbSegmentPart(
 
   return {
     slot,
+    pinSlot: activeSlot,
     image: img,
     localW: imgW,
     localH: imgH,
@@ -1717,6 +2862,7 @@ function computeStageLayout(
   updateSmoothing: boolean,
   selectedSlot: PuppetPartSlot,
   allowPartEditing: boolean,
+  timelineOverrides: TimelinePoseOverrides | null = null,
 ): { result: StageLayoutResult; scaleDelta: number } {
   const fRaw = activeFrame.face;
   if (updateSmoothing) {
@@ -1736,18 +2882,25 @@ function computeStageLayout(
   }
 
   const charScale = rig.characterScale;
-  const moveX = anim.smoothHeadX * rig.headMoveAmount * (stageW * 0.16);
-  const moveY = anim.smoothHeadY * rig.headMoveAmount * (stageH * 0.14);
-  const rawScaleDelta = rig.showFullBodyLegs
-    ? 1.0
-    : 1.0 + ((fRaw.present ? fRaw.headScale : 1.0) - 1.0) * rig.headScaleAmount;
-  const clampedScale = clamp(rawScaleDelta, 0.6, 1.55);
+  const moveX = timelineOverrides?.rootOffset
+    ? timelineOverrides.rootOffset.x * (stageW * 0.16)
+    : anim.smoothHeadX * rig.headMoveAmount * (stageW * 0.16);
+  const moveY = timelineOverrides?.rootOffset
+    ? timelineOverrides.rootOffset.y * (stageH * 0.14)
+    : anim.smoothHeadY * rig.headMoveAmount * (stageH * 0.14);
+  // Head/Camera Depth Scale now works in BOTH Full-Body and Upper-Body modes!
+  const rawScaleDelta =
+    1.0 + ((fRaw.present ? fRaw.headScale : 1.0) - 1.0) * rig.headScaleAmount;
+  const clampedScale = clamp(rawScaleDelta, 0.65, 1.55);
   const offsetUnit = Math.max(40, stageH * charScale * clampedScale);
 
   const rollAngle = anim.smoothRoll * rig.headTiltAmount;
   const headTurn = anim.smoothYaw * rig.headTurnParallax;
   const headNod = anim.smoothPitch * rig.headTurnParallax;
-  const bodyTurn = headTurn * rig.bodyTurnAmount;
+  const bodyTurn =
+    timelineOverrides?.bodyTurn !== undefined
+      ? timelineOverrides.bodyTurn * Math.max(0.5, rig.headTurnParallax * rig.bodyTurnAmount)
+      : headTurn * rig.bodyTurnAmount;
 
   const pose = activeFrame.poseLandmarks;
   const poseFresh = activeFrame.poseJointFresh;
@@ -1779,7 +2932,10 @@ function computeStageLayout(
   let torsoRoll = rollAngle * 0.22 + bodyTurn * 0.08;
   const lsPt = posePt(leftShIdx);
   const rsPt = posePt(rightShIdx);
-  if (lsPt && rsPt) {
+  if (timelineOverrides?.torsoRollRad !== undefined) {
+    // Honor keyed torso.roll directly at 1:1 (do not crush by 0.28x!)
+    torsoRoll = timelineOverrides.torsoRollRad;
+  } else if (lsPt && rsPt) {
     const dx = rsPt.x - lsPt.x;
     const dy = rsPt.y - lsPt.y;
     if (dx > stageW * 0.12 && Math.abs(dy) < dx * 0.45) {
@@ -1827,11 +2983,14 @@ function computeStageLayout(
   const neutralNeckToAnkle = Math.max(20, neutralNeckToHipY + neutralLegDrop);
   const groundAnkleY = stageH * baseCenterY + rig.stageOffsetY + neutralNeckToAnkle;
 
+  let resolvedMoveY = moveY;
   let resolvedNeckStageY: number;
   if (rig.showFullBodyLegs) {
     const standingNeckY = groundAnkleY - neutralNeckToAnkle * clampedScale;
-    const crouchDropY = clamp(moveY, 0, neutralLegDrop * clampedScale * 0.44);
-    resolvedNeckStageY = standingNeckY + crouchDropY;
+    const maxCrouchY = neutralLegDrop * clampedScale * 0.58;
+    const maxJumpUpY = -stageH * 0.72;
+    resolvedMoveY = clamp(moveY, maxJumpUpY, maxCrouchY);
+    resolvedNeckStageY = standingNeckY + resolvedMoveY;
   } else {
     resolvedNeckStageY = stageH * baseCenterY + rig.stageOffsetY + moveY;
   }
@@ -2306,11 +3465,15 @@ function computeStageLayout(
       x: waistStage.x - bodyTurn * torsoW * 0.09 + tOffX * offsetUnit,
       y: waistStage.y + tOffY * offsetUnit,
     };
-    const idleWag = Math.sin(timeSec * 2.6) * 0.07 * rig.idleMotionAmount;
+    const idleWag = timelineOverrides?.suppressTailIdle
+      ? 0
+      : Math.sin(timeSec * 2.6) * 0.07 * rig.idleMotionAmount;
+    const keyedTailSway = timelineOverrides?.tailSwayRad ?? 0;
     const wagAngle =
       idleWag -
       bodyTurn * 0.18 +
       chainTorsoRoll * 0.5 +
+      keyedTailSway +
       ((rig.partRotationOffset.tail ?? 0) * Math.PI) / 180;
     const xfData = makeAnchoredTransform(
       tailAttach,
@@ -2460,16 +3623,21 @@ function computeStageLayout(
         restHipOffsetX = (hx - neckMountUV.x) * torsoW;
       }
 
-      const groundedAnkleStage: Point = {
-        x:
-          baseStageOriginX +
-          torsoChainMove.x +
-          pelvisChainMove.x +
-          moveX * 0.85 +
-          restHipOffsetX +
-          sideSign * thighLen * 0.08,
-        y: groundAnkleY + torsoChainMove.y + pelvisChainMove.y,
-      };
+      const groundedAnkleStage: Point = rig.pinFeetToGround
+        ? {
+            x: baseStageOriginX + restHipOffsetX + sideSign * thighLen * 0.08,
+            y: groundAnkleY,
+          }
+        : {
+            x:
+              baseStageOriginX +
+              torsoChainMove.x +
+              pelvisChainMove.x +
+              moveX +
+              restHipOffsetX +
+              sideSign * thighLen * 0.08,
+            y: groundAnkleY + torsoChainMove.y + pelvisChainMove.y + resolvedMoveY,
+          };
 
       // Solve grounded or lifted leg target (exact port of buildLegJointTarget)
       const solveGroundedKnee = (targetAnkle: Point): { knee: Point; ankle: Point } => {
@@ -2548,7 +3716,7 @@ function computeStageLayout(
               x: knee.x + Math.cos(a2) * shinLen,
               y: knee.y + Math.sin(a2) * shinLen,
             };
-            if (rawTrackedAnkle.y <= groundedAnkleStage.y + 4) {
+            if (!rig.pinFeetToGround || rawTrackedAnkle.y <= groundedAnkleStage.y + 4) {
               legTarget = { knee, ankle: rawTrackedAnkle };
             } else {
               legTarget = solveGroundedKnee({
@@ -2674,7 +3842,9 @@ function computeStageLayout(
             ankleForFoot.x - kneeForFoot.x,
             Math.max(1, ankleForFoot.y - kneeForFoot.y),
           );
-          const ankleGroundTilt = shinAngle * 0.18;
+          const footOnGround =
+            rig.pinFeetToGround && Math.abs(ankleForFoot.y - groundAnkleY) < 6;
+          const ankleGroundTilt = footOnGround ? shinAngle * 0.05 : shinAngle * 0.22;
           const parentFootRot = followRotate
             ? parentLegRotRad + thighChainRot + (hasShin ? shinChainRot : 0)
             : 0;
@@ -2695,6 +3865,7 @@ function computeStageLayout(
           );
           partsBySlot[side.footSlot] = {
             slot: side.footSlot,
+            pinSlot: activeFootSlot,
             image: footImg,
             localW: baseFootW,
             localH: baseFootH,
@@ -2944,14 +4115,17 @@ function computeStageLayout(
         softTargetDist / Math.max(1, restArmSpan * constraintLimit),
       );
 
-      const rawDepth = clamp(trackedHand.scale, 0.88, 1.18);
-      handDepthScale = lerp(rawDepth, 1.0, restBlend);
+      const rawDepth = clamp(trackedHand.scale, 0.72, 1.55);
+      const depthAmt = rig.handDepthScaleAmount ?? 0.5;
+      const perspDepth = clamp(1 + (rawDepth - 1) * depthAmt, 0.65, 1.65);
+      handDepthScale = lerp(perspDepth, 1.0, restBlend);
       targetHandAngle = lerpAngle(trackedHand.wristAngle, restHandAngle, restBlend);
       palmSign = lerp(trackedHand.palmFacingSign, 1.0, restBlend);
 
       if (hasForearm) {
+        const armDepthStretch = 1 + (handDepthScale - 1) * 0.14;
         const effUpper = upperArmLen * stretchFactor;
-        const effFore = forearmLen * stretchFactor;
+        const effFore = forearmLen * stretchFactor * armDepthStretch;
         targetElbow = solveTwoBoneIKElbow(
           targetShoulder,
           desiredWrist,
@@ -3117,6 +4291,9 @@ function computeStageLayout(
     stagePins.push({ point: wristStage, color: "#fb923c" });
 
     if (hasForearm) {
+      // Taper depth perspective seamlessly down the arm chain (upper arm 25%, forearm 55%, hand 100%)
+      const upperDepthThick = armThickMult * (1 + (handDepthScale - 1) * 0.25);
+      const foreDepthThick = armThickMult * (1 + (handDepthScale - 1) * 0.55);
       const upperPart = buildLimbSegmentPart(
         rig,
         images,
@@ -3126,7 +4303,7 @@ function computeStageLayout(
         upperStart,
         upperEnd,
         baseUpperArmLen,
-        armThickMult,
+        upperDepthThick,
         false,
         upperLocalRot,
       );
@@ -3141,7 +4318,7 @@ function computeStageLayout(
         foreStart,
         foreEnd,
         baseForearmLen,
-        armThickMult,
+        foreDepthThick,
         false,
         foreLocalRot,
       );
@@ -3260,6 +4437,7 @@ function computeStageLayout(
         const interactiveSlot: PuppetPartSlot = isEditingBack ? backSlot : side.handSlot;
         partsBySlot[side.handSlot] = {
           slot: interactiveSlot,
+          pinSlot: activeHandSlot,
           image: handImg,
           localW: finalHandW,
           localH: finalHandH,
@@ -3300,6 +4478,7 @@ function computeStageLayout(
       parts: orderedParts,
       stagePins,
       trackedHandChains: handChains,
+      groundAnkleY,
     },
     scaleDelta: clampedScale,
   };
@@ -3354,14 +4533,17 @@ function drawLayoutToCanvas(
   }
 
   if (showPins) {
+    // Draw subtle skeletal joint crosshairs underneath interactive draggable sprite pins
     for (const pinItem of layout.stagePins) {
       ctx.save();
-      ctx.fillStyle = pinItem.color;
-      ctx.strokeStyle = "#000000";
-      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = "rgba(34, 211, 238, 0.55)";
+      ctx.lineWidth = 1;
+      const r = 4;
       ctx.beginPath();
-      ctx.arc(pinItem.point.x, pinItem.point.y, 4.5, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.moveTo(pinItem.point.x - r, pinItem.point.y);
+      ctx.lineTo(pinItem.point.x + r, pinItem.point.y);
+      ctx.moveTo(pinItem.point.x, pinItem.point.y - r);
+      ctx.lineTo(pinItem.point.x, pinItem.point.y + r);
       ctx.stroke();
       ctx.restore();
     }

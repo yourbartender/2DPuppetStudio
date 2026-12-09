@@ -11,7 +11,7 @@ import type { Plugin } from "vite";
  */
 export function copyMediapipeWasm(): Plugin {
   return {
-    name: "handosc-copy-mediapipe-wasm",
+    name: "2dpuppetstudio-copy-mediapipe-wasm",
     apply: () => true,
     configResolved() {
       try {

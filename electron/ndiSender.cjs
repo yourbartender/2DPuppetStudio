@@ -3,6 +3,7 @@
 // dynamically via koffi FFI — zero compile-time SDK dependency!
 
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 
 const NDI_FOURCC_BGRA = 0x41524742; // 'B','G','R','A'
@@ -10,18 +11,26 @@ const NDI_FRAME_PROGRESSIVE = 1;
 const NDI_SEND_TIMECODE_SYNTHESIZE = BigInt("9223372036854775807"); // INT64_MAX
 
 function candidateNdiPaths() {
+  const home = os.homedir();
+  const envDir = process.env.NDI_RUNTIME_DIR;
   if (process.platform === "darwin") {
     return [
+      envDir ? path.join(envDir, "libndi.dylib") : null,
+      path.join(home, "Library", "Application Support", "2DPuppetStudio", "lib", "libndi.dylib"),
+      path.join(home, ".local", "lib", "libndi.dylib"),
       "/usr/local/lib/libndi.dylib",
+      "/opt/homebrew/lib/libndi.dylib",
       "/Library/NDI SDK for Apple/lib/macOS/libndi.dylib",
       "/Library/Application Support/NewTek/NDI/libndi.dylib",
       "libndi.dylib",
-    ];
+    ].filter(Boolean);
   }
   if (process.platform === "win32") {
     const dirs = [
+      envDir,
       process.env.NDI_RUNTIME_DIR_V6,
       process.env.NDI_RUNTIME_DIR_V5,
+      path.join(home, "AppData", "Roaming", "2DPuppetStudio", "lib"),
       "C:\\Program Files\\NDI\\NDI 6 Runtime\\v6",
       "C:\\Program Files\\NDI\\NDI 5 Runtime\\v5",
       "C:\\Program Files\\NDI\\NDI 6 Tools\\Runtime",
@@ -33,12 +42,14 @@ function candidateNdiPaths() {
     return out;
   }
   return [
+    envDir ? path.join(envDir, "libndi.so") : null,
+    path.join(home, ".local", "lib", "libndi.so"),
     "/usr/local/lib/libndi.so",
     "/usr/lib/libndi.so",
     "libndi.so.6",
     "libndi.so.5",
     "libndi.so",
-  ];
+  ].filter(Boolean);
 }
 
 class NdiSenderBridge {
@@ -91,7 +102,7 @@ class NdiSenderBridge {
       this.reason =
         process.platform === "win32"
           ? "Install NDI Tools / Runtime (Processing.NDI.Lib.x64.dll)"
-          : "Install NDI Tools / Runtime (/usr/local/lib/libndi.dylib)";
+          : "Place libndi.dylib in ~/Library/Application Support/2DPuppetStudio/lib/ or install NDI Runtime";
       return;
     }
 
