@@ -952,4 +952,131 @@ public enum KeyframeSimplifier {
         }
         return result
     }
+
+    /// Simplifies the keyframes currently present in `clip` in place — NEVER resurrecting deleted keys
+    /// and NEVER discarding manual sparse keyframes!
+    public static func simplifyExistingClip(
+        _ clip: AnimationClip,
+        options: SimplificationOptions,
+        onlyKeyIDs: Set<String>? = nil
+    ) -> SimplificationResult {
+        var next = clip
+        let rawTotal = clip.totalKeyframeCount
+        var stats = SimplificationStats(rawFrameCount: rawTotal)
+        let tolMult = max(0.0, options.toleranceMultiplier)
+        guard tolMult > 0.01 else {
+            stats.outputKeyframeCount = rawTotal
+            return SimplificationResult(clip: next, stats: stats)
+        }
+
+        let filterSelected = (onlyKeyIDs != nil && !(onlyKeyIDs?.isEmpty ?? true))
+        var processed: Set<String> = []
+
+        for ch in Array(next.scalarTracks.keys) {
+            if processed.contains(ch) { continue }
+            guard let spec = AnimationTrackRegistry.channelByID[ch],
+                  let keys = next.scalarTracks[ch],
+                  keys.count >= 3 else {
+                processed.insert(ch)
+                continue
+            }
+
+            // Coupled 2D (ikX, ikY) simplification when timestamps match
+            if let partnerID = spec.coupledPartnerID,
+               !processed.contains(partnerID),
+               let partnerKeys = next.scalarTracks[partnerID],
+               partnerKeys.count == keys.count,
+               zip(keys, partnerKeys).allSatisfy({ abs($0.time - $1.time) < 1e-3 }) {
+                processed.insert(ch)
+                processed.insert(partnerID)
+
+                let times = keys.map(\.time)
+                let xs = keys.map(\.value)
+                let ys = partnerKeys.map(\.value)
+                let eps = spec.simplifyEpsilon * tolMult
+                var keep: Set<Int> = [0, keys.count - 1]
+                rdp2D(a: 0, b: keys.count - 1, times: times, xs: xs, ys: ys, eps: eps, keep: &keep)
+                for i in 0..<keys.count {
+                    if keys[i].easing == .hold || partnerKeys[i].easing == .hold {
+                        keep.insert(i)
+                    }
+                    if filterSelected, let sel = onlyKeyIDs,
+                       !sel.contains(keys[i].id) && !sel.contains(partnerKeys[i].id) {
+                        keep.insert(i)
+                    }
+                }
+                let sortedIdx = keep.sorted()
+                next.scalarTracks[ch] = sortedIdx.map { keys[$0] }
+                next.scalarTracks[partnerID] = sortedIdx.map { partnerKeys[$0] }
+                continue
+            }
+
+            processed.insert(ch)
+            let times = keys.map(\.time)
+            let rawVals = keys.map(\.value)
+            let vals = spec.isAngle ? unwrapAngles(rawVals) : rawVals
+            let eps = spec.simplifyEpsilon * tolMult
+            var keep: Set<Int> = [0, keys.count - 1]
+            rdp1D(a: 0, b: keys.count - 1, times: times, vals: vals, eps: eps, keep: &keep)
+            for i in 0..<keys.count {
+                if keys[i].easing == .hold { keep.insert(i) }
+                if spec.isBlinkPeakProtected, i > 0, i < vals.count - 1,
+                   vals[i] > 0.45, vals[i] >= vals[i - 1], vals[i] >= vals[i + 1] {
+                    keep.insert(i)
+                }
+                if filterSelected, let sel = onlyKeyIDs, !sel.contains(keys[i].id) {
+                    keep.insert(i)
+                }
+            }
+            let sortedIdx = keep.sorted()
+            next.scalarTracks[ch] = sortedIdx.map { keys[$0] }
+        }
+
+        stats.outputKeyframeCount = next.totalKeyframeCount
+        return SimplificationResult(clip: next, stats: stats)
+    }
+
+    private static func rdp1D(a: Int, b: Int, times: [Double], vals: [Double], eps: Double, keep: inout Set<Int>) {
+        guard b > a + 1 else { return }
+        let tA = times[a], tB = times[b]
+        let vA = vals[a], vB = vals[b]
+        let span = max(1e-6, tB - tA)
+        var maxErr = -1.0
+        var split = -1
+        for i in (a + 1)..<b {
+            let f = (times[i] - tA) / span
+            let err = abs(vals[i] - (vA + (vB - vA) * f))
+            if err > maxErr {
+                maxErr = err
+                split = i
+            }
+        }
+        if split >= 0 && maxErr > eps {
+            keep.insert(split)
+            rdp1D(a: a, b: split, times: times, vals: vals, eps: eps, keep: &keep)
+            rdp1D(a: split, b: b, times: times, vals: vals, eps: eps, keep: &keep)
+        }
+    }
+
+    private static func rdp2D(a: Int, b: Int, times: [Double], xs: [Double], ys: [Double], eps: Double, keep: inout Set<Int>) {
+        guard b > a + 1 else { return }
+        let span = max(1e-6, times[b] - times[a])
+        var maxErr = -1.0
+        var split = -1
+        for i in (a + 1)..<b {
+            let f = (times[i] - times[a]) / span
+            let ex = xs[i] - (xs[a] + (xs[b] - xs[a]) * f)
+            let ey = ys[i] - (ys[a] + (ys[b] - ys[a]) * f)
+            let err = hypot(ex, ey)
+            if err > maxErr {
+                maxErr = err
+                split = i
+            }
+        }
+        if split >= 0 && maxErr > eps {
+            keep.insert(split)
+            rdp2D(a: a, b: split, times: times, xs: xs, ys: ys, eps: eps, keep: &keep)
+            rdp2D(a: split, b: b, times: times, xs: xs, ys: ys, eps: eps, keep: &keep)
+        }
+    }
 }

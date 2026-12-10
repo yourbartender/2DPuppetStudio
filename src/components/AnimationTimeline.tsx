@@ -22,6 +22,8 @@ import {
   ZoomIn,
   ZoomOut,
   Maximize2,
+  Magnet,
+  Scissors,
 } from "lucide-react";
 import {
   ALL_GROUP_IDS,
@@ -30,7 +32,9 @@ import {
   CH,
   CHANNEL_BY_ID,
   SUBTRACKS_BY_GROUP,
+  allClipTimestamps,
   channelIDsForGroup,
+  channelLaneGroupsForSubTrack,
   cloneClip,
   deleteKeyframesByIds,
   duplicateKeyframesByIds,
@@ -41,6 +45,7 @@ import {
   keyframeIDsAtTime,
   moveKeyframesByIds,
   parseVisemeString,
+  quantizeTime,
   readPoseDiscrete,
   readPoseScalar,
   setDiscreteKeyframe,
@@ -77,9 +82,11 @@ interface AnimationTimelineProps {
 interface TimelineRow {
   id: string;
   isGroupHeader: boolean;
+  isChannelRow?: boolean;
   group: AnimationGroupID;
   groupAccent: string;
   subTrack?: AnimationSubTrack;
+  canExpandChannels?: boolean;
   title: string;
   isPrimary: boolean;
   channelIDs: string[];
@@ -89,12 +96,13 @@ const ROW_HEIGHT = 26;
 const RULER_HEIGHT = 24;
 const TREE_WIDTH = 228;
 
-type DopeDragMode = "moveKeys" | "stretchKeys" | "marquee";
+type DopeDragMode = "moveKeys" | "stretchKeys" | "marquee" | "resizeDuration";
 
 interface DopeDragSession {
   mode: DopeDragMode;
   baseClip: AnimationClip;
   anchorX: number;
+  anchorKeyTime: number;
   startX: number;
   startY: number;
   curX: number;
@@ -112,7 +120,7 @@ export function AnimationTimeline({
   frameRef,
   calibration,
   isTrackingRunning,
-  onStartTracking,
+  onStartTracking: _onStartTracking,
   poseCountdownSeconds,
   isDedicatedTab = true,
   onClose,
@@ -122,6 +130,9 @@ export function AnimationTimeline({
   const [laneWidth, setLaneWidth] = useState(640);
   const [showSimplify, setShowSimplify] = useState(false);
   const [simplifySelectedOnly, setSimplifySelectedOnly] = useState(false);
+  const [snapEnabled, setSnapEnabled] = useState(true);
+  const [snapGuideTime, setSnapGuideTime] = useState<number | null>(null);
+  const [expandedSubTracks, setExpandedSubTracks] = useState<Set<string>>(() => new Set());
   const [showEaseMenu, setShowEaseMenu] = useState(false);
   const [showOptions, setShowOptions] = useState(false);
   const [statusFlash, setStatusFlash] = useState("");
@@ -136,7 +147,9 @@ export function AnimationTimeline({
   const playheadLineRef = useRef<HTMLDivElement | null>(null);
   const playheadCapRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<DopeDragSession | null>(null);
-  const rulerDraggingRef = useRef(false);
+  const rulerDraggingRef = useRef<"scrub" | "duration" | null>(null);
+  const rulerDurationBaseRef = useRef<AnimationClip | null>(null);
+  const rulerDurationDidMoveRef = useRef(false);
   const importAnimRef = useRef<HTMLInputElement | null>(null);
   const ppsRef = useRef(pixelsPerSecond);
   ppsRef.current = pixelsPerSecond;
@@ -154,6 +167,15 @@ export function AnimationTimeline({
     }, 2600);
   }, []);
 
+  const toggleSubTrackExpanded = useCallback((subId: string) => {
+    setExpandedSubTracks((prev) => {
+      const next = new Set(prev);
+      if (next.has(subId)) next.delete(subId);
+      else next.add(subId);
+      return next;
+    });
+  }, []);
+
   const rows: TimelineRow[] = useMemo(() => {
     const out: TimelineRow[] = [];
     for (const grp of ANIMATION_GROUPS) {
@@ -168,21 +190,39 @@ export function AnimationTimeline({
       });
       if (anim.expandedGroups.has(grp.id)) {
         for (const sub of SUBTRACKS_BY_GROUP[grp.id]) {
+          const lanes = channelLaneGroupsForSubTrack(sub);
+          const canExpand = lanes.length > 1;
           out.push({
             id: `sub:${sub.id}`,
             isGroupHeader: false,
             group: grp.id,
             groupAccent: grp.accentHex,
             subTrack: sub,
+            canExpandChannels: canExpand,
             title: sub.title,
             isPrimary: sub.isPrimaryControl,
             channelIDs: sub.channelIDs,
           });
+          if (canExpand && expandedSubTracks.has(sub.id)) {
+            for (const lane of lanes) {
+              out.push({
+                id: `ch:${lane.id}`,
+                isGroupHeader: false,
+                isChannelRow: true,
+                group: grp.id,
+                groupAccent: lane.colorHex,
+                subTrack: sub,
+                title: lane.label,
+                isPrimary: false,
+                channelIDs: lane.channelIDs,
+              });
+            }
+          }
         }
       }
     }
     return out;
-  }, [anim.expandedGroups]);
+  }, [anim.expandedGroups, expandedSubTracks]);
 
   const totalRowsHeight = Math.max(ROW_HEIGHT * 6, rows.length * ROW_HEIGHT);
   const maxScroll = Math.max(
@@ -348,18 +388,28 @@ export function AnimationTimeline({
 
   const startRec = useCallback(
     (overdub: boolean) => {
-      if (!isTrackingRunning) onStartTracking();
+      // Respect camera OFF state — allows pure stage-drag puppeteering & overdub without hijacking the camera!
+      if (!isTrackingRunning) {
+        flash(
+          overdub
+            ? "Overdub recording (camera off — drag character on stage)"
+            : "Recording (camera off — drag character on stage)",
+        );
+      }
       anim.beginRecording(overdub);
     },
-    [isTrackingRunning, onStartTracking, anim],
+    [isTrackingRunning, anim, flash],
   );
 
   const startCountdownRec = useCallback(() => {
-    if (!isTrackingRunning) onStartTracking();
-    anim.startCountdownRecord(Math.max(5, poseCountdownSeconds), anim.sourceMode === "overdub");
-  }, [isTrackingRunning, onStartTracking, anim, poseCountdownSeconds]);
+    const overdub = anim.sourceMode === "overdub";
+    if (!isTrackingRunning) {
+      flash("Countdown started (camera off — drag character on stage when recording begins)");
+    }
+    anim.startCountdownRecord(Math.max(5, poseCountdownSeconds), overdub);
+  }, [isTrackingRunning, anim, poseCountdownSeconds, flash]);
 
-  // Keyboard shortcuts (Backspace/Delete, Space, K, Arrows, Cmd/Ctrl+Z)
+  // Keyboard shortcuts (⌘A, Esc, ⌘C/⌘V, Backspace/Delete, Space, K, Arrows, Alt+Shift+Arrows, ⌘Z)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -370,6 +420,36 @@ export function AnimationTimeline({
           target.tagName === "SELECT" ||
           target.isContentEditable)
       ) {
+        return;
+      }
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "a") {
+        e.preventDefault();
+        const count = anim.selectAllKeyframes();
+        flash(count > 0 ? `Selected all ${count} key(s)` : "No keyframes in clip");
+        return;
+      }
+
+      if (e.key === "Escape" && anim.selectedKeyframeIDs.size > 0) {
+        anim.setSelectedKeyframeIDs(new Set());
+        return;
+      }
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "c") {
+        if (anim.selectedKeyframeIDs.size > 0) {
+          e.preventDefault();
+          const n = anim.copySelectedKeyframes();
+          flash(`Copied ${n} key(s)`);
+        }
+        return;
+      }
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "v") {
+        const n = anim.pasteKeyframesAtPlayhead();
+        if (n > 0) {
+          e.preventDefault();
+          flash(`Pasted ${n} key(s) @ ${anim.playheadTimeRef.current.toFixed(2)}s`);
+        }
         return;
       }
 
@@ -397,6 +477,7 @@ export function AnimationTimeline({
       if (e.key === "ArrowLeft") {
         e.preventDefault();
         if (e.metaKey || e.ctrlKey) anim.jumpToStart();
+        else if (e.altKey && e.shiftKey) anim.jumpToAdjacentKeyframeInSelectedTrack(false);
         else if (e.shiftKey) anim.jumpToAdjacentKeyframe(false);
         else anim.stepFrame(-1);
         return;
@@ -405,6 +486,7 @@ export function AnimationTimeline({
       if (e.key === "ArrowRight") {
         e.preventDefault();
         if (e.metaKey || e.ctrlKey) anim.jumpToEnd();
+        else if (e.altKey && e.shiftKey) anim.jumpToAdjacentKeyframeInSelectedTrack(true);
         else if (e.shiftKey) anim.jumpToAdjacentKeyframe(true);
         else anim.stepFrame(1);
         return;
@@ -448,6 +530,39 @@ export function AnimationTimeline({
     return { minT: lo, maxT: hi };
   }, [anim.activeClip, anim.selectedKeyframeIDs]);
 
+  // Snap helper: magnetically snaps to any existing keyframe timestamp (or playhead) within 8px, else frame grid
+  const snapTimeToTargets = useCallback(
+    (
+      rawTime: number,
+      clip: AnimationClip,
+      excludeKeyIDs?: Set<string>,
+      bypassSnap = false,
+      includePlayhead = true,
+    ): { time: number; snappedToKey: number | null } => {
+      const clamped = Math.max(0, rawTime);
+      if (!snapEnabled || bypassSnap) {
+        return { time: clamped, snappedToKey: null };
+      }
+      const tolSec = 8.5 / Math.max(10, pixelsPerSecond);
+      const targets = allClipTimestamps(clip, excludeKeyIDs);
+      if (includePlayhead) targets.push(anim.playheadTimeRef.current);
+      let bestT: number | null = null;
+      let bestD = tolSec;
+      for (const t of targets) {
+        const d = Math.abs(t - clamped);
+        if (d < bestD) {
+          bestD = d;
+          bestT = t;
+        }
+      }
+      if (bestT !== null) {
+        return { time: bestT, snappedToKey: bestT };
+      }
+      return { time: quantizeTime(clip, clamped, true), snappedToKey: null };
+    },
+    [snapEnabled, pixelsPerSecond, anim.playheadTimeRef],
+  );
+
   // Draw Time Ruler
   useEffect(() => {
     const canvas = rulerCanvasRef.current;
@@ -466,8 +581,15 @@ export function AnimationTimeline({
     const dur = anim.activeClip.duration;
     const endX = timeToX(dur);
     if (endX < laneWidth) {
-      ctx.fillStyle = "rgba(0,0,0,0.35)";
+      ctx.fillStyle = "rgba(0,0,0,0.38)";
       ctx.fillRect(Math.max(0, endX), 0, Math.max(0, laneWidth - Math.max(0, endX)), RULER_HEIGHT);
+    }
+    // Crisp draggable Out / End-of-Clip marker bar
+    if (endX >= -4 && endX <= laneWidth + 4) {
+      ctx.fillStyle = "#a78bfa";
+      ctx.fillRect(endX - 2, 0, 4, RULER_HEIGHT);
+      ctx.fillStyle = "#0f1119";
+      ctx.fillRect(endX - 0.5, 5, 1, RULER_HEIGHT - 10);
     }
 
     const step = pixelsPerSecond >= 140 ? 0.25 : pixelsPerSecond >= 80 ? 0.5 : 1.0;
@@ -514,8 +636,17 @@ export function AnimationTimeline({
     const dur = clip.duration;
     const endX = timeToX(dur);
     if (endX < laneWidth) {
-      ctx.fillStyle = "rgba(0,0,0,0.30)";
+      ctx.fillStyle = "rgba(0,0,0,0.36)";
       ctx.fillRect(Math.max(0, endX), 0, Math.max(0, laneWidth - Math.max(0, endX)), totalRowsHeight);
+    }
+    // Draggable End-of-Clip boundary line (active vs inactive area)
+    if (endX >= -4 && endX <= laneWidth + 4) {
+      ctx.strokeStyle = "rgba(167,139,250,0.85)";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(endX, 0);
+      ctx.lineTo(endX, totalRowsHeight);
+      ctx.stroke();
     }
 
     // Vertical second gridlines
@@ -737,6 +868,28 @@ export function AnimationTimeline({
     const y = e.clientY - rect.top;
     const clip = anim.activeClip;
 
+    // 0. Check draggable End-of-Clip boundary line (Out point)
+    const outX = timeToX(clip.duration);
+    if (Math.abs(x - outX) <= 7) {
+      e.currentTarget.setPointerCapture(e.pointerId);
+      dragRef.current = {
+        mode: "resizeDuration",
+        baseClip: cloneClip(clip),
+        anchorX: x,
+        anchorKeyTime: clip.duration,
+        startX: x,
+        startY: y,
+        curX: x,
+        curY: y,
+        keyIDs: new Set(),
+        didMove: false,
+        stretchAnchorTime: 0,
+        stretchStartSpan: 1,
+        stretchIsLeft: false,
+      };
+      return;
+    }
+
     // 1. Check stretch brackets first
     if (selectedSpan) {
       const xL = timeToX(selectedSpan.minT) - 9;
@@ -748,6 +901,7 @@ export function AnimationTimeline({
           mode: "stretchKeys",
           baseClip: cloneClip(clip),
           anchorX: x,
+          anchorKeyTime: isLeft ? selectedSpan.minT : selectedSpan.maxT,
           startX: x,
           startY: y,
           curX: x,
@@ -802,6 +956,7 @@ export function AnimationTimeline({
           mode: "moveKeys",
           baseClip: cloneClip(clip),
           anchorX: x,
+          anchorKeyTime: bestT,
           startX: x,
           startY: y,
           curX: x,
@@ -822,6 +977,7 @@ export function AnimationTimeline({
       mode: "marquee",
       baseClip: clip,
       anchorX: x,
+      anchorKeyTime: xToTime(x),
       startX: x,
       startY: y,
       curX: x,
@@ -843,6 +999,24 @@ export function AnimationTimeline({
     drag.curX = x;
     drag.curY = y;
 
+    if (drag.mode === "resizeDuration") {
+      if (!drag.didMove && Math.abs(x - drag.anchorX) < 2) return;
+      if (!drag.didMove) {
+        anim.pushUndoSnapshot(drag.baseClip);
+        drag.didMove = true;
+      }
+      const rawT = Math.max(0.5, xToTime(x));
+      const snapped = snapTimeToTargets(rawT, drag.baseClip, undefined, e.metaKey || e.ctrlKey, true);
+      const newDur = Math.max(0.5, Math.round(snapped.time * 100) / 100);
+      setSnapGuideTime(snapped.snappedToKey);
+      const next = cloneClip(drag.baseClip);
+      next.duration = newDur;
+      if (next.loopOut !== undefined && next.loopOut > newDur) next.loopOut = newDur;
+      anim.replaceActiveClipLive(next);
+      setDragHud(`Clip Length: ${newDur.toFixed(2)}s`);
+      return;
+    }
+
     if (drag.mode === "moveKeys") {
       if (drag.keyIDs.size === 0) return;
       const dx = x - drag.anchorX;
@@ -851,15 +1025,30 @@ export function AnimationTimeline({
         anim.pushUndoSnapshot(drag.baseClip);
         drag.didMove = true;
       }
-      const dt = dx / Math.max(10, pixelsPerSecond);
+      const rawDt = dx / Math.max(10, pixelsPerSecond);
+      const rawAnchorTarget = Math.max(0, drag.anchorKeyTime + rawDt);
+      const snapped = snapTimeToTargets(
+        rawAnchorTarget,
+        drag.baseClip,
+        e.altKey ? undefined : drag.keyIDs,
+        e.metaKey || e.ctrlKey,
+        true,
+      );
+      const dt = snapped.time - drag.anchorKeyTime;
+      setSnapGuideTime(snapped.snappedToKey);
       const next = cloneClip(drag.baseClip);
+      const snapToGrid = snapEnabled && !(e.metaKey || e.ctrlKey) && snapped.snappedToKey === null;
       if (e.altKey) {
-        const newIDs = duplicateKeyframesByIds(next, drag.keyIDs, dt, true);
+        const newIDs = duplicateKeyframesByIds(next, drag.keyIDs, dt, snapToGrid);
         anim.setSelectedKeyframeIDs(newIDs);
-        setDragHud(`Duplicate ${dt >= 0 ? "+" : ""}${dt.toFixed(2)}s`);
+        setDragHud(
+          `Duplicate ${dt >= 0 ? "+" : ""}${dt.toFixed(2)}s${snapped.snappedToKey !== null ? " 🧲" : ""}`,
+        );
       } else {
-        moveKeyframesByIds(next, drag.keyIDs, dt, true);
-        setDragHud(`Move ${dt >= 0 ? "+" : ""}${dt.toFixed(2)}s`);
+        moveKeyframesByIds(next, drag.keyIDs, dt, snapToGrid);
+        setDragHud(
+          `Move ${dt >= 0 ? "+" : ""}${dt.toFixed(2)}s${snapped.snappedToKey !== null ? " 🧲" : ""}`,
+        );
       }
       anim.replaceActiveClipLive(next);
     } else if (drag.mode === "stretchKeys") {
@@ -868,13 +1057,22 @@ export function AnimationTimeline({
         anim.pushUndoSnapshot(drag.baseClip);
         drag.didMove = true;
       }
-      const curT = xToTime(x);
+      const rawT = xToTime(x);
+      const snapped = snapTimeToTargets(rawT, drag.baseClip, drag.keyIDs, e.metaKey || e.ctrlKey, true);
+      setSnapGuideTime(snapped.snappedToKey);
+      const curT = snapped.time;
       const newSpan = drag.stretchIsLeft
         ? Math.max(0.05, drag.stretchAnchorTime - curT)
         : Math.max(0.05, curT - drag.stretchAnchorTime);
       const scale = newSpan / Math.max(0.05, drag.stretchStartSpan);
       const next = cloneClip(drag.baseClip);
-      stretchKeyframesByIds(next, drag.keyIDs, drag.stretchAnchorTime, scale, !e.altKey);
+      stretchKeyframesByIds(
+        next,
+        drag.keyIDs,
+        drag.stretchAnchorTime,
+        scale,
+        snapEnabled && !(e.metaKey || e.ctrlKey),
+      );
       anim.replaceActiveClipLive(next);
       setDragHud(`Stretch ${Math.round(scale * 100)}%`);
     } else if (drag.mode === "marquee") {
@@ -889,6 +1087,7 @@ export function AnimationTimeline({
     const drag = dragRef.current;
     dragRef.current = null;
     setDragHud("");
+    setSnapGuideTime(null);
     if (!drag) return;
 
     if (drag.mode === "marquee") {
@@ -915,11 +1114,18 @@ export function AnimationTimeline({
         }
         anim.setSelectedKeyframeIDs(found);
       } else {
-        // Plain click on empty lane: deselect & move playhead
+        // Plain click on empty lane: deselect & move playhead (with magnetic snap!)
         anim.setSelectedKeyframeIDs(new Set());
         anim.setIsPlaying(false);
         anim.setSourceMode("timeline");
-        anim.setPlayheadTime(Math.min(anim.activeClip.duration, xToTime(drag.curX)));
+        const snapped = snapTimeToTargets(
+          xToTime(drag.curX),
+          anim.activeClip,
+          undefined,
+          e.metaKey || e.ctrlKey,
+          false,
+        );
+        anim.setPlayheadTime(Math.min(anim.activeClip.duration, snapped.time));
       }
       drawDopeSheet();
     }
@@ -1240,6 +1446,37 @@ export function AnimationTimeline({
               >
                 Duplicate Selected (+0.25s)
               </button>
+              <div className="my-1 h-px bg-white/10" />
+              <button
+                type="button"
+                onClick={() => {
+                  const n = anim.makeActiveClipSeamlessLoop();
+                  setShowEaseMenu(false);
+                  flash(
+                    n > 0
+                      ? `Sealed seamless loop (${n} tracks matched start → end)`
+                      : "No keyframes to loop",
+                  );
+                }}
+                className="block w-full rounded px-2 py-1 text-left text-[11px] font-semibold text-violet-200 hover:bg-violet-500/25"
+              >
+                Make Seamless Loop (Start → End)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const res = anim.trimActiveClipToKeyframes(true);
+                  setShowEaseMenu(false);
+                  flash(
+                    res.trimmed
+                      ? `Trimmed clip to ${res.newDuration.toFixed(2)}s`
+                      : "No keyframes to trim",
+                  );
+                }}
+                className="block w-full rounded px-2 py-1 text-left text-[11px] text-slate-200 hover:bg-white/10"
+              >
+                Trim Clip to Active Keyframes
+              </button>
             </div>
           )}
         </div>
@@ -1311,43 +1548,51 @@ export function AnimationTimeline({
                 )}
               </div>
 
-              <div className="grid grid-cols-4 gap-1 text-[10px]">
-                {(["minimal", "balanced", "detailed", "raw"] as SimplifyPreset[]).map((p) => {
-                  const label =
-                    p === "raw" ? (anim.hasRawTake ? "Raw 30fps" : "Original") : p;
-                  return (
-                    <button
-                      key={p}
-                      type="button"
-                      disabled={totalKeys === 0 && !anim.hasRawTake}
-                      onClick={() =>
-                        anim.applySimplify(
-                          simplifyStrengthForPreset(p),
-                          p,
-                          simplifySelectedOnly && selCount >= 3,
-                        )
-                      }
-                      className={`rounded py-1 capitalize transition disabled:opacity-40 ${
-                        anim.simplifyPreset === p
-                          ? "bg-violet-500 font-semibold text-white"
-                          : "bg-white/8 text-slate-300 hover:bg-white/15"
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  );
-                })}
+              <div className="grid grid-cols-5 gap-1 text-[9.5px]">
+                {(["extremes", "minimal", "balanced", "detailed", "raw"] as SimplifyPreset[]).map(
+                  (p) => {
+                    const label =
+                      p === "raw"
+                        ? anim.hasRawTake
+                          ? "Raw"
+                          : "Orig"
+                        : p === "extremes"
+                          ? "Extremes"
+                          : p;
+                    return (
+                      <button
+                        key={p}
+                        type="button"
+                        disabled={totalKeys === 0 && !anim.hasRawTake}
+                        onClick={() =>
+                          anim.applySimplify(
+                            simplifyStrengthForPreset(p),
+                            p,
+                            simplifySelectedOnly && selCount >= 3,
+                          )
+                        }
+                        className={`rounded py-1 capitalize transition disabled:opacity-40 ${
+                          anim.simplifyPreset === p
+                            ? "bg-violet-500 font-semibold text-white"
+                            : "bg-white/8 text-slate-300 hover:bg-white/15"
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    );
+                  },
+                )}
               </div>
               <div className="space-y-1">
                 <div className="flex justify-between text-[10px] text-slate-300">
-                  <span>Simplification Tolerance</span>
+                  <span>Extremes Reduction Strength</span>
                   <span className="font-mono">{anim.simplifyStrength.toFixed(2)}×</span>
                 </div>
                 <input
                   type="range"
                   min={0}
-                  max={3}
-                  step={0.05}
+                  max={6}
+                  step={0.1}
                   disabled={totalKeys === 0 && !anim.hasRawTake}
                   value={anim.simplifyStrength}
                   onChange={(e) =>
@@ -1360,7 +1605,7 @@ export function AnimationTimeline({
                   className="w-full accent-violet-400 disabled:opacity-40"
                 />
                 <p className="text-[9.5px] leading-snug text-slate-400">
-                  Simplifies the current visible keyframes in place — never brings back deleted keys or removes manual edits. Press ⌘Z to undo.
+                  Keeps motion extremes &amp; holds while letting cubic ease-in-out generate smooth inbetweens. Preserves manual edits — press ⌘Z to undo.
                 </p>
               </div>
               <div className="flex gap-1.5">
@@ -1402,6 +1647,39 @@ export function AnimationTimeline({
         >
           <Activity className="h-3 w-3" />
           Curves
+        </button>
+
+        {/* Magnetic Keyframe Snap Toggle */}
+        <button
+          type="button"
+          onClick={() => setSnapEnabled((s) => !s)}
+          className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[10px] font-semibold transition ${
+            snapEnabled
+              ? "bg-violet-500/25 text-violet-200 ring-1 ring-violet-400/35"
+              : "bg-white/5 text-slate-400 hover:bg-white/10"
+          }`}
+          title="Magnetic Snap to Keyframes & Frame Grid (hold ⌘/Ctrl while dragging to bypass)"
+        >
+          <Magnet className="h-3 w-3" />
+          Snap
+        </button>
+
+        {/* Trim Empty Space to Active Keyframes */}
+        <button
+          type="button"
+          onClick={() => {
+            const res = anim.trimActiveClipToKeyframes(true);
+            flash(
+              res.trimmed
+                ? `Trimmed clip to ${res.newDuration.toFixed(2)}s`
+                : "No keyframes to trim",
+            );
+          }}
+          className="inline-flex items-center gap-1 rounded-md bg-white/8 px-2 py-1 text-[10px] font-medium text-slate-200 hover:bg-violet-500/25 hover:text-violet-100"
+          title="Trim empty lead/tail space to active keyframes (or drag the violet end-of-clip line directly!)"
+        >
+          <Scissors className="h-3 w-3" />
+          Trim
         </button>
 
         {/* Visible Timeline Zoom Controls (also works via Trackpad Pinch, Alt+Scroll, or Shift+Scroll!) */}
@@ -1604,6 +1882,132 @@ export function AnimationTimeline({
         </div>
       </div>
 
+      {/* Contextual Quick-Insert Strip for Mouth Visemes, Blinks & Hand Palm/Gestures */}
+      {!anim.showCurveEditor &&
+        (anim.selectedSubTrackID === "headFace.mouth" ||
+          anim.selectedSubTrackID === "headFace.eyes" ||
+          anim.selectedSubTrackID === "leftArm.ik" ||
+          anim.selectedSubTrackID === "rightArm.ik") && (
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-white/10 bg-[#171a2b] px-3 py-1 text-[10px]">
+            {anim.selectedSubTrackID === "headFace.mouth" && (
+              <>
+                <span className="font-semibold text-sky-300">Insert Viseme @ Playhead:</span>
+                {[
+                  { v: "neutral", l: "M (Neutral)", open: 0 },
+                  { v: "ah", l: "Ah (Open)", open: 0.72 },
+                  { v: "oh", l: "Oh (Round)", open: 0.55 },
+                  { v: "smile", l: "Ee (Smile)", open: 0.28 },
+                  { v: "wide", l: "AA (Wide)", open: 0.92 },
+                ].map((opt) => (
+                  <button
+                    key={opt.v}
+                    type="button"
+                    onClick={() => {
+                      const t = anim.playheadTimeRef.current;
+                      if (anim.sourceMode === "live") anim.setSourceMode("timeline");
+                      anim.mutateActiveClip((clip) => {
+                        setDiscreteKeyframe(clip, CH.viseme, t, opt.v, true);
+                        setScalarKeyframe(clip, CH.mouthOpen, t, opt.open, "easeInOut", true);
+                      }, true);
+                      flash(`Viseme ${opt.l} @ ${t.toFixed(2)}s`);
+                    }}
+                    className="rounded border border-sky-400/35 bg-sky-500/15 px-2 py-0.5 font-mono font-semibold text-sky-100 hover:bg-sky-500/30"
+                  >
+                    +{opt.l}
+                  </button>
+                ))}
+              </>
+            )}
+
+            {anim.selectedSubTrackID === "headFace.eyes" && (
+              <>
+                <span className="font-semibold text-sky-300">Insert Blink / Wink @ Playhead:</span>
+                {[
+                  { l: "Blink (Both)", bl: 1, br: 1, pulse: true },
+                  { l: "Wink Left", bl: 1, br: 0, pulse: true },
+                  { l: "Wink Right", bl: 0, br: 1, pulse: true },
+                  { l: "Eyes Open", bl: 0, br: 0, pulse: false },
+                ].map((opt) => (
+                  <button
+                    key={opt.l}
+                    type="button"
+                    onClick={() => {
+                      const t = anim.playheadTimeRef.current;
+                      if (anim.sourceMode === "live") anim.setSourceMode("timeline");
+                      anim.mutateActiveClip((clip) => {
+                        if (opt.pulse) {
+                          setScalarKeyframe(clip, CH.blinkL, Math.max(0, t - 0.08), 0, "easeInOut", true);
+                          setScalarKeyframe(clip, CH.blinkR, Math.max(0, t - 0.08), 0, "easeInOut", true);
+                          setScalarKeyframe(clip, CH.blinkL, t, opt.bl, "easeInOut", true);
+                          setScalarKeyframe(clip, CH.blinkR, t, opt.br, "easeInOut", true);
+                          setScalarKeyframe(clip, CH.blinkL, t + 0.1, 0, "easeInOut", true);
+                          setScalarKeyframe(clip, CH.blinkR, t + 0.1, 0, "easeInOut", true);
+                        } else {
+                          setScalarKeyframe(clip, CH.blinkL, t, 0, "easeInOut", true);
+                          setScalarKeyframe(clip, CH.blinkR, t, 0, "easeInOut", true);
+                        }
+                      }, true);
+                      flash(`${opt.l} @ ${t.toFixed(2)}s`);
+                    }}
+                    className="rounded border border-sky-400/35 bg-sky-500/15 px-2 py-0.5 font-semibold text-sky-100 hover:bg-sky-500/30"
+                  >
+                    +{opt.l}
+                  </button>
+                ))}
+              </>
+            )}
+
+            {(anim.selectedSubTrackID === "leftArm.ik" ||
+              anim.selectedSubTrackID === "rightArm.ik") && (() => {
+              const isL = anim.selectedSubTrackID === "leftArm.ik";
+              const palmCh = isL ? CH.armLPalmFlip : CH.armRPalmFlip;
+              const gestCh = isL ? CH.armLGesture : CH.armRGesture;
+              return (
+                <>
+                  <span className="font-semibold text-emerald-300">
+                    {isL ? "L Hand" : "R Hand"} @ Playhead:
+                  </span>
+                  {(["palm", "back"] as const).map((side) => (
+                    <button
+                      key={side}
+                      type="button"
+                      onClick={() => {
+                        const t = anim.playheadTimeRef.current;
+                        if (anim.sourceMode === "live") anim.setSourceMode("timeline");
+                        anim.mutateActiveClip((clip) => {
+                          setDiscreteKeyframe(clip, palmCh, t, side, true);
+                        }, true);
+                        flash(`${isL ? "L" : "R"} Hand → ${side}`);
+                      }}
+                      className="rounded border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 font-mono font-semibold capitalize text-emerald-100 hover:bg-emerald-500/30"
+                    >
+                      +{side}
+                    </button>
+                  ))}
+                  <span className="ml-1 text-slate-400">Gesture:</span>
+                  {["open", "point", "fist", "peace", "thumbsUp"].map((g) => (
+                    <button
+                      key={g}
+                      type="button"
+                      onClick={() => {
+                        const t = anim.playheadTimeRef.current;
+                        if (anim.sourceMode === "live") anim.setSourceMode("timeline");
+                        anim.mutateActiveClip((clip) => {
+                          setDiscreteKeyframe(clip, gestCh, t, g, true);
+                        }, true);
+                        flash(`${isL ? "L" : "R"} Gesture: ${g}`);
+                      }}
+                      className="rounded border border-violet-400/30 bg-violet-500/15 px-1.5 py-0.5 font-mono capitalize text-violet-100 hover:bg-violet-500/30"
+                    >
+                      +{g}
+                    </button>
+                  ))}
+                </>
+              );
+            })()}
+          </div>
+        )}
+
       {/* Main Body: Curves View OR Unified Row-Locked Tree + Dope Sheet */}
       <div ref={timelineBodyRef} className="flex min-h-0 flex-1 flex-col overflow-hidden">
       {anim.showCurveEditor ? (
@@ -1613,7 +2017,9 @@ export function AnimationTimeline({
             style={{ width: TREE_WIDTH }}
             className="shrink-0 overflow-y-auto border-r border-white/10 bg-[#121520]"
           >
-            {rows.map((row) => {
+            {rows
+              .filter((r) => !r.isChannelRow)
+              .map((row) => {
               const isExpanded = anim.expandedGroups.has(row.group);
               const isSelSub = !row.isGroupHeader && anim.selectedSubTrackID === row.subTrack?.id;
               return (
@@ -1694,25 +2100,71 @@ export function AnimationTimeline({
             <div
               ref={laneWrapRef}
               className="relative min-w-0 flex-1 cursor-ew-resize overflow-hidden select-none"
+              title="Click/drag to scrub playhead (snaps to keys) · Drag violet end-bar to resize clip length"
               onPointerDown={(e) => {
-                rulerDraggingRef.current = true;
                 e.currentTarget.setPointerCapture(e.pointerId);
                 const rect = e.currentTarget.getBoundingClientRect();
+                const x = e.clientX - rect.left;
+                const outX = timeToX(anim.activeClip.duration);
+                if (Math.abs(x - outX) <= 8) {
+                  rulerDraggingRef.current = "duration";
+                  rulerDurationBaseRef.current = cloneClip(anim.activeClip);
+                  rulerDurationDidMoveRef.current = false;
+                  return;
+                }
+                rulerDraggingRef.current = "scrub";
                 anim.setIsPlaying(false);
                 anim.setSourceMode("timeline");
-                anim.setPlayheadTime(
-                  Math.min(anim.activeClip.duration, xToTime(e.clientX - rect.left)),
+                const snapped = snapTimeToTargets(
+                  xToTime(x),
+                  anim.activeClip,
+                  undefined,
+                  e.metaKey || e.ctrlKey,
+                  false,
                 );
+                setSnapGuideTime(snapped.snappedToKey);
+                anim.setPlayheadTime(Math.min(anim.activeClip.duration, snapped.time));
               }}
               onPointerMove={(e) => {
                 if (!rulerDraggingRef.current) return;
                 const rect = e.currentTarget.getBoundingClientRect();
-                anim.setPlayheadTime(
-                  Math.min(anim.activeClip.duration, xToTime(e.clientX - rect.left)),
+                const x = e.clientX - rect.left;
+                if (rulerDraggingRef.current === "duration" && rulerDurationBaseRef.current) {
+                  if (!rulerDurationDidMoveRef.current) {
+                    anim.pushUndoSnapshot(rulerDurationBaseRef.current);
+                    rulerDurationDidMoveRef.current = true;
+                  }
+                  const snapped = snapTimeToTargets(
+                    Math.max(0.5, xToTime(x)),
+                    rulerDurationBaseRef.current,
+                    undefined,
+                    e.metaKey || e.ctrlKey,
+                    true,
+                  );
+                  const newDur = Math.max(0.5, Math.round(snapped.time * 100) / 100);
+                  setSnapGuideTime(snapped.snappedToKey);
+                  const next = cloneClip(rulerDurationBaseRef.current);
+                  next.duration = newDur;
+                  if (next.loopOut !== undefined && next.loopOut > newDur) next.loopOut = newDur;
+                  anim.replaceActiveClipLive(next);
+                  setDragHud(`Clip Length: ${newDur.toFixed(2)}s`);
+                  return;
+                }
+                const snapped = snapTimeToTargets(
+                  xToTime(x),
+                  anim.activeClip,
+                  undefined,
+                  e.metaKey || e.ctrlKey,
+                  false,
                 );
+                setSnapGuideTime(snapped.snappedToKey);
+                anim.setPlayheadTime(Math.min(anim.activeClip.duration, snapped.time));
               }}
               onPointerUp={(e) => {
-                rulerDraggingRef.current = false;
+                rulerDraggingRef.current = null;
+                rulerDurationBaseRef.current = null;
+                setSnapGuideTime(null);
+                setDragHud("");
                 if (e.currentTarget.hasPointerCapture(e.pointerId)) {
                   e.currentTarget.releasePointerCapture(e.pointerId);
                 }
@@ -1839,9 +2291,70 @@ export function AnimationTimeline({
                             S
                           </button>
                         </>
+                      ) : row.isChannelRow ? (
+                        <>
+                          <span className="w-6 shrink-0" />
+                          <span
+                            className="h-1.5 w-1.5 shrink-0 rounded-sm"
+                            style={{ backgroundColor: row.groupAccent }}
+                          />
+                          <span className="flex-1 truncate text-[10px] text-slate-400">
+                            {row.title}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const t = anim.playheadTimeRef.current;
+                              const ids = keyframeIDsAtTime(anim.activeClip, row.channelIDs, t);
+                              if (ids.size > 0) {
+                                anim.mutateActiveClip((c) => deleteKeyframesByIds(c, ids), true);
+                              } else {
+                                const pose =
+                                  anim.sourceMode === "live"
+                                    ? extractPoseFromFrame(frameRef.current, calibration, store.rig).pose
+                                    : evaluateClipAt(anim.activeClip, t);
+                                anim.mutateActiveClip((clip) => {
+                                  for (const chID of row.channelIDs) {
+                                    const spec = CHANNEL_BY_ID[chID];
+                                    if (!spec) continue;
+                                    if (spec.isDiscrete) {
+                                      setDiscreteKeyframe(clip, chID, t, readPoseDiscrete(pose, chID), true);
+                                    } else {
+                                      setScalarKeyframe(clip, chID, t, readPoseScalar(pose, chID), "easeInOut", true);
+                                    }
+                                  }
+                                }, true);
+                                flash(`Keyed ${row.title} @ ${t.toFixed(2)}s`);
+                              }
+                            }}
+                            className="rounded p-0.5 text-slate-500 hover:bg-white/10 hover:text-violet-300"
+                            title={`Toggle ${row.title} keyframe at playhead`}
+                          >
+                            <Diamond className="h-2.5 w-2.5" />
+                          </button>
+                        </>
                       ) : (
                         <>
-                          <span className="w-3" />
+                          {row.canExpandChannels && row.subTrack ? (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleSubTrackExpanded(row.subTrack!.id);
+                              }}
+                              className="rounded p-0.5 text-slate-400 hover:bg-white/10 hover:text-white"
+                              title="Expand separate Rotation / Position / Expression channels"
+                            >
+                              {expandedSubTracks.has(row.subTrack.id) ? (
+                                <ChevronDown className="h-2.5 w-2.5" />
+                              ) : (
+                                <ChevronRight className="h-2.5 w-2.5" />
+                              )}
+                            </button>
+                          ) : (
+                            <span className="w-3.5" />
+                          )}
                           <span
                             className="h-1.5 w-1.5 shrink-0 rounded-full"
                             style={{
@@ -1910,6 +2423,17 @@ export function AnimationTimeline({
                   style={{ width: laneWidth, height: totalRowsHeight }}
                   className="block cursor-default select-none touch-none"
                 />
+
+                {/* Magnetic Keyframe Snap Guide Line */}
+                {snapGuideTime !== null && (
+                  <div
+                    className="pointer-events-none absolute top-0 w-[1.5px] bg-yellow-400/90 shadow-[0_0_6px_rgba(250,204,21,0.8)]"
+                    style={{
+                      left: timeToX(snapGuideTime),
+                      height: totalRowsHeight,
+                    }}
+                  />
+                )}
 
                 {/* Isolated 60fps Vertical Playhead Needle */}
                 <div

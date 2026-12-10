@@ -504,6 +504,11 @@ public struct AnimationTimelineView: View {
             // Simplify & De-Glitch Popover (hidden under 1 clean button until clicked!)
             Button {
                 showSimplifyPopover.toggle()
+                if showSimplifyPopover {
+                    anim.beginSimplifySession()
+                } else {
+                    anim.endSimplifySession()
+                }
             } label: {
                 HStack(spacing: 3) {
                     Image(systemName: "sparkles").font(.system(size: 9.5))
@@ -698,7 +703,7 @@ public struct AnimationTimelineView: View {
             if let stats = anim.lastSimplificationStats, anim.hasLastRawTake {
                 Text(
                     String(
-                        format: "Last take: %d raw frames → %d keyframes (%.0f%% reduced)%@",
+                        format: "Fresh take: %d raw frames → %d keyframes (%.0f%% reduced)%@",
                         stats.rawFrameCount,
                         stats.outputKeyframeCount,
                         stats.reductionPercent,
@@ -708,12 +713,12 @@ public struct AnimationTimelineView: View {
                 .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
             } else {
-                Text("Record a take to adjust live simplification, or run De-Glitch on existing keyframes.")
+                Text("Simplifies current visible keyframes in place — preserves all manual edits and deletions. Press ⌘Z to undo.")
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
             }
 
-            // Preset pills (applies to last take if present)
+            // Preset pills (works on fresh take OR current edited timeline clip!)
             HStack(spacing: 5) {
                 ForEach(SimplificationPreset.allCases) { preset in
                     let active = anim.simplificationOptions.preset == preset
@@ -722,11 +727,9 @@ public struct AnimationTimelineView: View {
                         opts.preset = preset
                         opts.toleranceMultiplier = preset.toleranceMultiplier
                         anim.simplificationOptions = opts
-                        if anim.hasLastRawTake {
-                            _ = anim.reapplySimplificationToLastTake(options: opts)
-                        }
+                        _ = anim.reapplySimplificationToLastTake(options: opts)
                     } label: {
-                        Text(preset.label)
+                        Text(preset == .raw && !anim.hasLastRawTake ? "Original" : preset.label)
                             .font(.system(size: 10.5, weight: active ? .bold : .medium))
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
@@ -754,14 +757,12 @@ public struct AnimationTimelineView: View {
                             var opts = anim.simplificationOptions
                             opts.toleranceMultiplier = v
                             anim.simplificationOptions = opts
-                            if anim.hasLastRawTake {
-                                _ = anim.reapplySimplificationToLastTake(options: opts)
-                            }
+                            _ = anim.reapplySimplificationToLastTake(options: opts)
                         }
                     ),
                     in: 0.0...3.0
                 )
-                .disabled(!anim.hasLastRawTake)
+                .disabled(anim.activeClip.totalKeyframeCount == 0 && !anim.hasLastRawTake)
             }
 
             Toggle("Auto-Scrub Tracking Glitches on Record", isOn: Binding(

@@ -177,9 +177,11 @@ export interface RawTakeSample {
   trackedLeftArm: boolean;
   trackedRightArm: boolean;
   trackedLegs: boolean;
+  /** True when user explicitly dragged the character on stage to record root.x / root.y */
+  trackedStageDragRoot?: boolean;
 }
 
-export type SimplifyPreset = "minimal" | "balanced" | "detailed" | "raw";
+export type SimplifyPreset = "extremes" | "minimal" | "balanced" | "detailed" | "raw";
 
 // ── Channel Constants & 3-Tier Collapsible Limb Registry ──
 
@@ -552,8 +554,8 @@ const restRightWrist = Math.atan2(0.9, 0.08) + Math.PI * 0.5;
 
 export const ANIMATION_CHANNELS: AnimationChannelSpec[] = [
   // Body & Root
-  chSpec(CH.rootX, "Root X", "bodyRoot", "bodyRoot.main", { simplifyEpsilon: 0.022, colorHex: "#f59e0b" }),
-  chSpec(CH.rootY, "Root Y", "bodyRoot", "bodyRoot.main", { simplifyEpsilon: 0.022, colorHex: "#fbbf24" }),
+  chSpec(CH.rootX, "Root X", "bodyRoot", "bodyRoot.main", { simplifyEpsilon: 0.022, glitchJumpThreshold: 4.0, colorHex: "#f59e0b" }),
+  chSpec(CH.rootY, "Root Y", "bodyRoot", "bodyRoot.main", { simplifyEpsilon: 0.022, glitchJumpThreshold: 4.0, colorHex: "#fbbf24" }),
   chSpec(CH.rootScale, "Root Scale", "bodyRoot", "bodyRoot.main", { defaultValue: 1, simplifyEpsilon: 0.025, colorHex: "#fcd34d" }),
   chSpec(CH.torsoRoll, "Torso Roll", "bodyRoot", "bodyRoot.main", { isAngle: true, simplifyEpsilon: 0.025, colorHex: "#f97316" }),
   chSpec(CH.bodyTurn, "Body Turn", "bodyRoot", "bodyRoot.main", { simplifyEpsilon: 0.03, colorHex: "#fb923c" }),
@@ -1370,8 +1372,10 @@ export function extractPoseFromFrame(
       if (pS && pE && Math.hypot(pE.x - pS.x, pE.y - pS.y) > 0.025) {
         const tdx = pE.x - pS.x;
         const tdy = pE.y - pS.y;
-        const poleDot = tdx * (outSign * 0.68) + tdy;
-        elbowPole = poleDot >= -0.02 ? 1 : -1;
+        const tLen = Math.max(1e-4, Math.hypot(tdx, tdy));
+        // Outward-biased human elbow pole (outSign * 1.0, +0.42) — stay +1 unless strongly inverted
+        const poleDot = (tdx * (outSign * 1.0) + tdy * 0.42) / (tLen * 1.0846);
+        elbowPole = poleDot < -0.55 ? -1 : 1;
       }
       const active = !hand.isGhost || rb < 0.92;
       return [
@@ -1407,13 +1411,14 @@ export function extractPoseFromFrame(
       const fFore = Math.max(0.65, Math.min(1.08, Math.hypot(fDx, fDy) / (camShoulderSpan * 0.76)));
       const ikX = Math.cos(uAng) * 0.51 * uFore + Math.cos(fAng) * 0.49 * fFore;
       const ikY = Math.sin(uAng) * 0.51 * uFore + Math.sin(fAng) * 0.49 * fFore;
-      const poleDot = uDx * (outSign * 0.68) + uDy;
+      const uLen = Math.max(1e-4, Math.hypot(uDx, uDy));
+      const poleDot = (uDx * (outSign * 1.0) + uDy * 0.42) / (uLen * 1.0846);
       return [
         {
           isActive: true,
           ikX,
           ikY,
-          elbowPole: poleDot >= -0.02 ? 1 : -1,
+          elbowPole: poleDot < -0.55 ? -1 : 1,
           wristAngle: fAng + Math.PI * 0.5,
           depthScale: 1,
           palmFlip: 1,
@@ -1606,7 +1611,7 @@ export function moveKeyframesByIds(
       if (!ids.has(k.id)) return k;
       changed = true;
       const nt = quantizeTime(clip, k.time + deltaTime, snap);
-      maxT = Math.max(maxT, nt + 0.5);
+      if (nt > maxT) maxT = nt;
       return { ...k, time: nt };
     });
     if (changed) clip.scalarTracks[ch] = dedupeScalar(keys);
@@ -1617,7 +1622,7 @@ export function moveKeyframesByIds(
       if (!ids.has(k.id)) return k;
       changed = true;
       const nt = quantizeTime(clip, k.time + deltaTime, snap);
-      maxT = Math.max(maxT, nt + 0.5);
+      if (nt > maxT) maxT = nt;
       return { ...k, time: nt };
     });
     if (changed) clip.discreteTracks[ch] = dedupeDiscrete(keys);
@@ -1639,7 +1644,7 @@ export function duplicateKeyframesByIds(
     for (const k of clip.scalarTracks[ch]) {
       if (!ids.has(k.id)) continue;
       const nt = quantizeTime(clip, k.time + deltaTime, snap);
-      maxT = Math.max(maxT, nt + 0.5);
+      if (nt > maxT) maxT = nt;
       const id = crypto.randomUUID();
       newIDs.add(id);
       additions.push({
@@ -1658,7 +1663,7 @@ export function duplicateKeyframesByIds(
     for (const k of clip.discreteTracks[ch]) {
       if (!ids.has(k.id)) continue;
       const nt = quantizeTime(clip, k.time + deltaTime, snap);
-      maxT = Math.max(maxT, nt + 0.5);
+      if (nt > maxT) maxT = nt;
       const id = crypto.randomUUID();
       newIDs.add(id);
       additions.push({ ...k, id, time: nt });
@@ -1686,7 +1691,7 @@ export function stretchKeyframesByIds(
       if (!ids.has(k.id)) return k;
       changed = true;
       const nt = quantizeTime(clip, anchorTime + (k.time - anchorTime) * scaleFactor, snap);
-      maxT = Math.max(maxT, nt + 0.5);
+      if (nt > maxT) maxT = nt;
       return { ...k, time: nt };
     });
     if (changed) clip.scalarTracks[ch] = dedupeScalar(keys);
@@ -1697,12 +1702,236 @@ export function stretchKeyframesByIds(
       if (!ids.has(k.id)) return k;
       changed = true;
       const nt = quantizeTime(clip, anchorTime + (k.time - anchorTime) * scaleFactor, snap);
-      maxT = Math.max(maxT, nt + 0.5);
+      if (nt > maxT) maxT = nt;
       return { ...k, time: nt };
     });
     if (changed) clip.discreteTracks[ch] = dedupeDiscrete(keys);
   }
   clip.duration = maxT;
+}
+
+/**
+ * Evaluates EVERY animated channel at `loopIn` (default 0) and stamps identical keyframes
+ * at `loopOut` (default `clip.duration`) so start and end poses match 100% seamlessly!
+ */
+export function makeSeamlessLoop(clip: AnimationClip): number {
+  const tStart = clip.loopIn ?? 0;
+  const tEnd = clip.loopOut ?? clip.duration;
+  if (tEnd <= tStart + 0.05) return 0;
+  let stamped = 0;
+
+  for (const [ch, keys] of Object.entries(clip.scalarTracks)) {
+    if (!keys || keys.length === 0) continue;
+    const spec = CHANNEL_BY_ID[ch];
+    const startVal = evaluateScalarTrack(
+      keys,
+      tStart,
+      spec?.defaultValue ?? 0,
+      spec?.isAngle ?? false,
+    );
+    // Ensure clean start key at tStart AND exact matching end key at tEnd
+    setScalarKeyframe(clip, ch, tStart, startVal, "easeInOut", true);
+    setScalarKeyframe(clip, ch, tEnd, startVal, "easeInOut", true);
+    // Clear any stale custom handles on the start & end keys so boundary tangents stay smooth
+    const updated = clip.scalarTracks[ch];
+    if (updated && updated.length >= 2) {
+      const first = updated.find((k) => Math.abs(k.time - tStart) < 0.02);
+      const last = updated.find((k) => Math.abs(k.time - tEnd) < 0.02);
+      if (first) {
+        first.handles = undefined;
+        first.easing = "easeInOut";
+      }
+      if (last) {
+        last.handles = undefined;
+        last.easing = "easeInOut";
+      }
+    }
+    stamped += 1;
+  }
+
+  for (const [ch, keys] of Object.entries(clip.discreteTracks)) {
+    if (!keys || keys.length === 0) continue;
+    const spec = CHANNEL_BY_ID[ch];
+    const startVal = evaluateDiscreteTrack(keys, tStart, spec?.defaultDiscreteValue ?? "");
+    setDiscreteKeyframe(clip, ch, tStart, startVal, true);
+    setDiscreteKeyframe(clip, ch, tEnd, startVal, true);
+    stamped += 1;
+  }
+
+  return stamped;
+}
+
+/**
+ * Trims empty leading/trailing timeline space so the clip wraps cleanly around remaining keyframes.
+ */
+export function trimClipToKeyframes(
+  clip: AnimationClip,
+  shiftStartToZero = true,
+): { trimmed: boolean; newDuration: number } {
+  let minT = Infinity;
+  let maxT = -Infinity;
+  for (const keys of Object.values(clip.scalarTracks)) {
+    for (const k of keys) {
+      if (k.time < minT) minT = k.time;
+      if (k.time > maxT) maxT = k.time;
+    }
+  }
+  for (const keys of Object.values(clip.discreteTracks)) {
+    for (const k of keys) {
+      if (k.time < minT) minT = k.time;
+      if (k.time > maxT) maxT = k.time;
+    }
+  }
+  if (!Number.isFinite(minT) || !Number.isFinite(maxT)) {
+    return { trimmed: false, newDuration: clip.duration };
+  }
+
+  const shift = shiftStartToZero && minT > 0.02 ? minT : 0;
+  if (shift > 0) {
+    for (const ch of Object.keys(clip.scalarTracks)) {
+      clip.scalarTracks[ch] = dedupeScalar(
+        clip.scalarTracks[ch].map((k) => ({
+          ...k,
+          time: quantizeTime(clip, Math.max(0, k.time - shift), true),
+        })),
+      );
+    }
+    for (const ch of Object.keys(clip.discreteTracks)) {
+      clip.discreteTracks[ch] = dedupeDiscrete(
+        clip.discreteTracks[ch].map((k) => ({
+          ...k,
+          time: quantizeTime(clip, Math.max(0, k.time - shift), true),
+        })),
+      );
+    }
+  }
+
+  const newDur = Math.max(0.5, Math.round(Math.max(0.5, maxT - shift) * 100) / 100);
+  clip.duration = newDur;
+  clip.loopIn = undefined;
+  clip.loopOut = undefined;
+  return { trimmed: true, newDuration: newDur };
+}
+
+export function allClipKeyframeIDs(clip: AnimationClip): Set<string> {
+  const out = new Set<string>();
+  for (const keys of Object.values(clip.scalarTracks)) {
+    for (const k of keys) out.add(k.id);
+  }
+  for (const keys of Object.values(clip.discreteTracks)) {
+    for (const k of keys) out.add(k.id);
+  }
+  return out;
+}
+
+export function allClipTimestamps(
+  clip: AnimationClip,
+  excludeKeyIDs?: Set<string>,
+): number[] {
+  const times: number[] = [];
+  for (const keys of Object.values(clip.scalarTracks)) {
+    for (const k of keys) {
+      if (excludeKeyIDs?.has(k.id)) continue;
+      times.push(k.time);
+    }
+  }
+  for (const keys of Object.values(clip.discreteTracks)) {
+    for (const k of keys) {
+      if (excludeKeyIDs?.has(k.id)) continue;
+      times.push(k.time);
+    }
+  }
+  if (times.length === 0) return [];
+  times.sort((a, b) => a - b);
+  const deduped: number[] = [times[0]];
+  for (let i = 1; i < times.length; i++) {
+    if (times[i] - deduped[deduped.length - 1] > 0.008) {
+      deduped.push(times[i]);
+    }
+  }
+  return deduped;
+}
+
+export function nearestKeyframeTimeInChannels(
+  clip: AnimationClip,
+  channelIDs: string[],
+  currentTime: number,
+  forward: boolean,
+): number | null {
+  const times = summaryTimestamps(clip, channelIDs);
+  const eps = 0.002;
+  if (forward) {
+    for (const t of times) {
+      if (t > currentTime + eps) return t;
+    }
+    return null;
+  }
+  for (let i = times.length - 1; i >= 0; i--) {
+    if (times[i] < currentTime - eps) return times[i];
+  }
+  return null;
+}
+
+export interface ChannelLaneGroup {
+  id: string;
+  label: string;
+  channelIDs: string[];
+  colorHex: string;
+}
+
+/**
+ * Splits a sub-track into clear, separable Dope Sheet channel lanes
+ * (e.g., Position X/Y separated cleanly from Rotation, 2.5D Turn/Nod, and Expressions!).
+ */
+export function channelLaneGroupsForSubTrack(sub: AnimationSubTrack): ChannelLaneGroup[] {
+  const out: ChannelLaneGroup[] = [];
+  const used = new Set<string>();
+  const addPair = (id: string, label: string, a: string, b: string) => {
+    if (sub.channelIDs.includes(a) && sub.channelIDs.includes(b) && !used.has(a) && !used.has(b)) {
+      used.add(a);
+      used.add(b);
+      out.push({
+        id: `${sub.id}:${id}`,
+        label,
+        channelIDs: [a, b],
+        colorHex: CHANNEL_BY_ID[a]?.colorHex ?? "#a78bfa",
+      });
+    }
+  };
+
+  // Group X/Y position pairs while keeping Rotation, Roll, Yaw, Pitch, Scale, etc. completely separate!
+  addPair("rootXY", "Position X / Y", CH.rootX, CH.rootY);
+  addPair("headXY", "Head Move X / Y", CH.headX, CH.headY);
+  addPair("armLXY", "L Hand Position X / Y", CH.armLIkX, CH.armLIkY);
+  addPair("armRXY", "R Hand Position X / Y", CH.armRIkX, CH.armRIkY);
+  addPair("legLXY", "L Foot Position X / Y", CH.legLIkX, CH.legLIkY);
+  addPair("legRXY", "R Foot Position X / Y", CH.legRIkX, CH.legRIkY);
+
+  // Pair any `<slot>.offsetX` + `<slot>.offsetY` cleanly while leaving `<slot>.fkRot` separate!
+  for (const ch of sub.channelIDs) {
+    if (used.has(ch)) continue;
+    if (ch.endsWith(".offsetX")) {
+      const yCh = ch.replace(".offsetX", ".offsetY");
+      if (sub.channelIDs.includes(yCh) && !used.has(yCh)) {
+        addPair(`off_${ch}`, "Move Offset X / Y", ch, yCh);
+        continue;
+      }
+    }
+  }
+
+  for (const ch of sub.channelIDs) {
+    if (used.has(ch)) continue;
+    const spec = CHANNEL_BY_ID[ch];
+    if (!spec) continue;
+    used.add(ch);
+    out.push({
+      id: `${sub.id}:${ch}`,
+      label: spec.label,
+      channelIDs: [ch],
+      colorHex: spec.colorHex,
+    });
+  }
+  return out;
 }
 
 export function setEasingByIds(
@@ -1851,11 +2080,80 @@ function scrubGlitches(
   return out;
 }
 
+/** Smooth cubic ease-in-out (classic animation slow-in / slow-out between extremes) */
+function easeInOutScalar(vA: number, vB: number, frac: number): number {
+  const f = Math.max(0, Math.min(1, frac));
+  const s = f * f * (3 - 2 * f);
+  return vA + (vB - vA) * s;
+}
+
+/**
+ * Hysteresis Peak-Valley Detector (Animator's Extremes Finder):
+ * Finds true motion extremes (peaks & valleys where motion reverses by at least `minProm`),
+ * ignoring micro-jitter from webcam tracking while locking onto every apex of a gesture/wave/jump.
+ */
+function findProminentExtrema1D(vals: number[], minProm: number): number[] {
+  const n = vals.length;
+  if (n <= 2) return Array.from({ length: n }, (_, i) => i);
+  const out: number[] = [0];
+  let mode = 0; // 1 = seeking max, -1 = seeking min
+  let extIdx = 0;
+  let extVal = vals[0];
+  const prom = Math.max(1e-5, minProm);
+  for (let i = 1; i < n - 1; i++) {
+    const v = vals[i];
+    if (mode === 0) {
+      if (v >= extVal + prom) {
+        mode = 1;
+        extIdx = i;
+        extVal = v;
+      } else if (v <= extVal - prom) {
+        mode = -1;
+        extIdx = i;
+        extVal = v;
+      }
+    } else if (mode === 1) {
+      if (v >= extVal) {
+        extIdx = i;
+        extVal = v;
+      } else if (v <= extVal - prom) {
+        out.push(extIdx);
+        mode = -1;
+        extIdx = i;
+        extVal = v;
+      }
+    } else {
+      if (v <= extVal) {
+        extIdx = i;
+        extVal = v;
+      } else if (v >= extVal + prom) {
+        out.push(extIdx);
+        mode = 1;
+        extIdx = i;
+        extVal = v;
+      }
+    }
+  }
+  if (mode !== 0 && extIdx > out[out.length - 1] && extIdx < n - 1) {
+    out.push(extIdx);
+  }
+  out.push(n - 1);
+  return out;
+}
+
+/**
+ * Animator's Extremes-First Cubic Simplifier (1D):
+ * 1. Seeds true motion extremes (peaks & valleys via hysteresis prominence) first!
+ * 2. Measures error against smooth cubic ease-in-out (the exact curve the timeline plays back!),
+ *    so smooth swings between two extremes need ZERO redundant inbetween keyframes!
+ * 3. Runs backward redundancy pruning so every remaining keyframe is genuinely load-bearing.
+ */
 function rdpIndices1D(times: number[], vals: number[], epsilon: number): number[] {
   const n = times.length;
   if (n <= 2) return Array.from({ length: n }, (_, i) => i);
-  const keep = new Set<number>([0, n - 1]);
+  const keep = new Set<number>(findProminentExtrema1D(vals, epsilon * 1.1));
 
+  // Phase 2: Recursive cubic ease-in-out error splitting only where breakdowns are genuinely needed
   const recurse = (a: number, b: number) => {
     if (b <= a + 1) return;
     const tA = times[a];
@@ -1867,7 +2165,7 @@ function rdpIndices1D(times: number[], vals: number[], epsilon: number): number[
     let split = -1;
     for (let i = a + 1; i < b; i++) {
       const frac = (times[i] - tA) / span;
-      const interp = vA + (vB - vA) * frac;
+      const interp = easeInOutScalar(vA, vB, frac);
       const err = Math.abs(vals[i] - interp);
       if (err > maxErr) {
         maxErr = err;
@@ -1881,10 +2179,47 @@ function rdpIndices1D(times: number[], vals: number[], epsilon: number): number[
     }
   };
 
-  recurse(0, n - 1);
-  return [...keep].sort((a, b) => a - b);
+  const initialSorted = [...keep].sort((a, b) => a - b);
+  for (let k = 0; k < initialSorted.length - 1; k++) {
+    recurse(initialSorted[k], initialSorted[k + 1]);
+  }
+
+  // Phase 3: Backward redundancy pruning (remove any intermediate key whose removal keeps cubic error <= epsilon)
+  const indices = [...keep].sort((a, b) => a - b);
+  let changed = true;
+  while (changed && indices.length > 2) {
+    changed = false;
+    let bestDropIdx = -1;
+    let bestDropErr = epsilon;
+    for (let k = 1; k < indices.length - 1; k++) {
+      const a = indices[k - 1];
+      const b = indices[k + 1];
+      const span = Math.max(1e-6, times[b] - times[a]);
+      let maxErr = 0;
+      for (let i = a + 1; i < b; i++) {
+        const frac = (times[i] - times[a]) / span;
+        const err = Math.abs(vals[i] - easeInOutScalar(vals[a], vals[b], frac));
+        if (err > maxErr) maxErr = err;
+      }
+      if (maxErr <= bestDropErr) {
+        bestDropErr = maxErr;
+        bestDropIdx = k;
+      }
+    }
+    if (bestDropIdx >= 0) {
+      indices.splice(bestDropIdx, 1);
+      changed = true;
+    }
+  }
+
+  return indices;
 }
 
+/**
+ * Animator's Extremes-First Cubic Simplifier (Coupled 2D XY for Hand & Foot IK):
+ * Seeds prominent X/Y trajectory extremes first, keeps X & Y timestamps 100% locked together,
+ * and lets cubic ease-in-out generate smooth inbetweens with zero redundant keys!
+ */
 function rdpIndices2D(
   times: number[],
   xs: number[],
@@ -1893,7 +2228,10 @@ function rdpIndices2D(
 ): number[] {
   const n = times.length;
   if (n <= 2) return Array.from({ length: n }, (_, i) => i);
-  const keep = new Set<number>([0, n - 1]);
+  const keep = new Set<number>([
+    ...findProminentExtrema1D(xs, epsilon * 1.15),
+    ...findProminentExtrema1D(ys, epsilon * 1.15),
+  ]);
 
   const recurse = (a: number, b: number) => {
     if (b <= a + 1) return;
@@ -1902,8 +2240,8 @@ function rdpIndices2D(
     let split = -1;
     for (let i = a + 1; i < b; i++) {
       const f = (times[i] - times[a]) / span;
-      const ex = xs[i] - (xs[a] + (xs[b] - xs[a]) * f);
-      const ey = ys[i] - (ys[a] + (ys[b] - ys[a]) * f);
+      const ex = xs[i] - easeInOutScalar(xs[a], xs[b], f);
+      const ey = ys[i] - easeInOutScalar(ys[a], ys[b], f);
       const err = Math.hypot(ex, ey);
       if (err > maxErr) {
         maxErr = err;
@@ -1917,18 +2255,54 @@ function rdpIndices2D(
     }
   };
 
-  recurse(0, n - 1);
-  return [...keep].sort((a, b) => a - b);
+  const initSorted = [...keep].sort((a, b) => a - b);
+  for (let k = 0; k < initSorted.length - 1; k++) {
+    recurse(initSorted[k], initSorted[k + 1]);
+  }
+
+  // Backward redundancy pruning against smooth 2D cubic ease-in-out playback
+  const indices = [...keep].sort((a, b) => a - b);
+  let changed = true;
+  while (changed && indices.length > 2) {
+    changed = false;
+    let bestDropIdx = -1;
+    let bestDropErr = epsilon;
+    for (let k = 1; k < indices.length - 1; k++) {
+      const a = indices[k - 1];
+      const b = indices[k + 1];
+      const span = Math.max(1e-6, times[b] - times[a]);
+      let maxErr = 0;
+      for (let i = a + 1; i < b; i++) {
+        const f = (times[i] - times[a]) / span;
+        const ex = xs[i] - easeInOutScalar(xs[a], xs[b], f);
+        const ey = ys[i] - easeInOutScalar(ys[a], ys[b], f);
+        const err = Math.hypot(ex, ey);
+        if (err > maxErr) maxErr = err;
+      }
+      if (maxErr <= bestDropErr) {
+        bestDropErr = maxErr;
+        bestDropIdx = k;
+      }
+    }
+    if (bestDropIdx >= 0) {
+      indices.splice(bestDropIdx, 1);
+      changed = true;
+    }
+  }
+
+  return indices;
 }
 
 export function simplifyStrengthForPreset(preset: SimplifyPreset): number {
   switch (preset) {
+    case "extremes":
+      return 4.5;
     case "minimal":
-      return 2.4;
+      return 2.8;
     case "balanced":
-      return 1.0;
+      return 1.6;
     case "detailed":
-      return 0.45;
+      return 0.7;
     case "raw":
       return 0.0;
   }
@@ -1946,29 +2320,15 @@ export function simplifyRecordedTake(
 
   const times = samples.map((s) => s.time);
   const maxSampleT = times[times.length - 1];
-  clip.duration = Math.max(clip.duration, Math.ceil((maxSampleT + 0.25) * 4) / 4);
+  // In overdub, preserve existing clip duration cleanly unless recording genuinely extends beyond it.
+  if (overdub && maxSampleT <= clip.duration + 0.05) {
+    // Keep exact existing clip.duration
+  } else {
+    clip.duration = Math.max(clip.duration, Math.ceil((maxSampleT + 0.25) * 4) / 4);
+  }
 
-  // Clear armed tracks if not overdubbing (or clear recorded time range in overdub)
   const tStart = times[0];
   const tEnd = maxSampleT;
-  for (const spec of ANIMATION_CHANNELS) {
-    if (!armedGroups.has(spec.group)) continue;
-    if (!overdub) {
-      delete clip.scalarTracks[spec.id];
-      delete clip.discreteTracks[spec.id];
-    } else {
-      if (clip.scalarTracks[spec.id]) {
-        clip.scalarTracks[spec.id] = clip.scalarTracks[spec.id].filter(
-          (k) => k.time < tStart - 0.01 || k.time > tEnd + 0.01,
-        );
-      }
-      if (clip.discreteTracks[spec.id]) {
-        clip.discreteTracks[spec.id] = clip.discreteTracks[spec.id].filter(
-          (k) => k.time < tStart - 0.01 || k.time > tEnd + 0.01,
-        );
-      }
-    }
-  }
 
   const processed = new Set<string>();
   const recordableIds = new Set<string>([
@@ -1982,6 +2342,7 @@ export function simplifyRecordedTake(
     CH.legRIkX, CH.legRIkY, CH.legRKneePole, CH.legRFootTilt,
   ]);
 
+  const hasStageDragRoot = samples.some((s) => Boolean(s.trackedStageDragRoot));
   const groupWasTracked = (g: AnimationGroupID): boolean => {
     switch (g) {
       case "bodyRoot":
@@ -1997,10 +2358,43 @@ export function simplifyRecordedTake(
     }
   };
 
+  // Determine exactly which channels were actively recorded in this take:
+  // - Stage-dragging the character ALWAYS records root.x / root.y (even with camera off or bodyRoot unarmed).
+  // - All other channels require their group to be armed AND actually tracked by camera/body pose.
+  const isChannelRecorded = (spec: AnimationChannelSpec): boolean => {
+    if (!recordableIds.has(spec.id)) return false;
+    if ((spec.id === CH.rootX || spec.id === CH.rootY) && hasStageDragRoot) {
+      return true;
+    }
+    return armedGroups.has(spec.group) && groupWasTracked(spec.group);
+  };
+
+  // Clear existing tracks ONLY for channels actually being recorded!
+  // Never wipe untracked limbs (e.g., arms/legs/head when overdubbing body drag with camera off)
+  // and never wipe non-recordable manual FK tracks (torsoFkRot, tailSway, etc.) during overdub!
   for (const spec of ANIMATION_CHANNELS) {
-    if (!recordableIds.has(spec.id)) continue;
-    if (!armedGroups.has(spec.group) || processed.has(spec.id)) continue;
-    if (!groupWasTracked(spec.group)) continue;
+    if (!overdub) {
+      if (!armedGroups.has(spec.group)) continue;
+      delete clip.scalarTracks[spec.id];
+      delete clip.discreteTracks[spec.id];
+    } else {
+      if (!isChannelRecorded(spec)) continue;
+      if (clip.scalarTracks[spec.id]) {
+        clip.scalarTracks[spec.id] = clip.scalarTracks[spec.id].filter(
+          (k) => k.time < tStart - 0.01 || k.time > tEnd + 0.01,
+        );
+      }
+      if (clip.discreteTracks[spec.id]) {
+        clip.discreteTracks[spec.id] = clip.discreteTracks[spec.id].filter(
+          (k) => k.time < tStart - 0.01 || k.time > tEnd + 0.01,
+        );
+      }
+    }
+  }
+
+  for (const spec of ANIMATION_CHANNELS) {
+    if (processed.has(spec.id)) continue;
+    if (!isChannelRecorded(spec)) continue;
 
     if (spec.isDiscrete) {
       processed.add(spec.id);
@@ -2094,12 +2488,22 @@ export function simplifyRecordedTake(
     processed.add(spec.id);
     let vals = samples.map((s) => readPoseScalar(s.pose, spec.id));
     if (spec.isAngle) vals = unwrapAngles(vals);
-    vals = scrubGlitches(times, vals, spec.glitchJumpThreshold, spec.isBlinkPeakProtected);
+    const isStageDraggedRoot =
+      hasStageDragRoot && (spec.id === CH.rootX || spec.id === CH.rootY);
+    if (!isStageDraggedRoot) {
+      vals = scrubGlitches(times, vals, spec.glitchJumpThreshold, spec.isBlinkPeakProtected);
+    }
 
     const deadzone = spec.simplifyEpsilon * 0.85;
     const minV = Math.min(...vals);
     const maxV = Math.max(...vals);
+    const hadPriorKeysInRange =
+      overdub &&
+      Boolean(
+        baseClip.scalarTracks[spec.id]?.some((k) => k.time >= tStart - 0.01 && k.time <= tEnd + 0.01),
+      );
     if (
+      !hadPriorKeysInRange &&
       Math.abs(minV - spec.defaultValue) <= deadzone &&
       Math.abs(maxV - spec.defaultValue) <= deadzone
     ) {
@@ -2313,6 +2717,12 @@ export interface AnimationController {
   jumpToEnd: () => void;
   stepFrame: (delta: number) => void;
   jumpToAdjacentKeyframe: (forward: boolean) => void;
+  jumpToAdjacentKeyframeInSelectedTrack: (forward: boolean) => void;
+  selectAllKeyframes: () => number;
+  copySelectedKeyframes: () => number;
+  pasteKeyframesAtPlayhead: () => number;
+  makeActiveClipSeamlessLoop: () => number;
+  trimActiveClipToKeyframes: (shiftStartToZero?: boolean) => { trimmed: boolean; newDuration: number };
   deleteSelectedKeyframes: () => number;
 
   beginRecording: (overdub: boolean) => void;
@@ -2354,7 +2764,7 @@ export function useAnimationController(
   const [selectedSubTrackID, setSelectedSubTrackID] = useState("leftArm.ik");
   const [selectedKeyframeIDs, setSelectedKeyframeIDs] = useState<Set<string>>(() => new Set());
   const [simplifyPreset, setSimplifyPreset] = useState<SimplifyPreset>("balanced");
-  const [simplifyStrength, setSimplifyStrength] = useState<number>(1.0);
+  const [simplifyStrength, setSimplifyStrength] = useState<number>(1.6);
   const [hasRawTake, setHasRawTake] = useState(false);
   const [simplifyBaselineKeyCount, setSimplifyBaselineKeyCount] = useState<number | null>(null);
   const [undoVer, setUndoVer] = useState(0);
@@ -2368,8 +2778,15 @@ export function useAnimationController(
   const rawTakeOverdubRef = useRef<boolean>(false);
   const simplifySessionBaseRef = useRef<AnimationClip | null>(null);
   const simplifySessionPushedUndoRef = useRef<boolean>(false);
+  const clipboardRef = useRef<{
+    baseTime: number;
+    scalar: { ch: string; key: ScalarKeyframe }[];
+    discrete: { ch: string; key: DiscreteKeyframe }[];
+  } | null>(null);
   const recStartPerfRef = useRef<number>(0);
   const recStartTimeRef = useRef<number>(0);
+  const recOverdubEndLimitRef = useRef<number | null>(null);
+  const stopRecordingRef = useRef<(() => number) | null>(null);
   const countdownIntervalRef = useRef<number | null>(null);
 
   const clipsRef = useRef(clips);
@@ -2606,6 +3023,121 @@ export function useAnimationController(
     [sourceMode, emitPlayhead],
   );
 
+  const jumpToAdjacentKeyframeInSelectedTrack = useCallback(
+    (forward: boolean) => {
+      setIsPlaying(false);
+      if (sourceMode === "live") setSourceMode("timeline");
+      const sub =
+        ANIMATION_SUBTRACKS.find((s) => s.id === selectedSubTrackID) ?? ANIMATION_SUBTRACKS[0];
+      if (!sub) return;
+      const t = nearestKeyframeTimeInChannels(
+        activeClipRef.current,
+        sub.channelIDs,
+        playheadTimeRef.current,
+        forward,
+      );
+      if (t !== null) emitPlayhead(t);
+    },
+    [sourceMode, selectedSubTrackID, emitPlayhead],
+  );
+
+  const selectAllKeyframes = useCallback(() => {
+    const all = allClipKeyframeIDs(activeClipRef.current);
+    setSelectedKeyframeIDs(all);
+    return all.size;
+  }, []);
+
+  const copySelectedKeyframes = useCallback(() => {
+    const clip = activeClipRef.current;
+    const ids = selectedKeyframeIDs;
+    if (ids.size === 0) return 0;
+    const scalar: { ch: string; key: ScalarKeyframe }[] = [];
+    const discrete: { ch: string; key: DiscreteKeyframe }[] = [];
+    let minT = Infinity;
+    for (const [ch, keys] of Object.entries(clip.scalarTracks)) {
+      for (const k of keys) {
+        if (ids.has(k.id)) {
+          minT = Math.min(minT, k.time);
+          scalar.push({
+            ch,
+            key: { ...k, handles: k.handles ? { ...k.handles } : undefined },
+          });
+        }
+      }
+    }
+    for (const [ch, keys] of Object.entries(clip.discreteTracks)) {
+      for (const k of keys) {
+        if (ids.has(k.id)) {
+          minT = Math.min(minT, k.time);
+          discrete.push({ ch, key: { ...k } });
+        }
+      }
+    }
+    const total = scalar.length + discrete.length;
+    if (total === 0) return 0;
+    clipboardRef.current = { baseTime: Number.isFinite(minT) ? minT : 0, scalar, discrete };
+    return total;
+  }, [selectedKeyframeIDs]);
+
+  const pasteKeyframesAtPlayhead = useCallback(() => {
+    const cb = clipboardRef.current;
+    if (!cb) return 0;
+    const targetBase = playheadTimeRef.current;
+    const pastedIDs = new Set<string>();
+    mutateActiveClip((clip) => {
+      let maxT = clip.duration;
+      for (const item of cb.scalar) {
+        const nt = quantizeTime(clip, targetBase + (item.key.time - cb.baseTime), true);
+        if (nt > maxT) maxT = nt;
+        const id = crypto.randomUUID();
+        pastedIDs.add(id);
+        const cloned: ScalarKeyframe = {
+          ...item.key,
+          id,
+          time: nt,
+          handles: item.key.handles ? { ...item.key.handles } : undefined,
+        };
+        clip.scalarTracks[item.ch] = dedupeScalar([...(clip.scalarTracks[item.ch] ?? []), cloned]);
+      }
+      for (const item of cb.discrete) {
+        const nt = quantizeTime(clip, targetBase + (item.key.time - cb.baseTime), true);
+        if (nt > maxT) maxT = nt;
+        const id = crypto.randomUUID();
+        pastedIDs.add(id);
+        const cloned: DiscreteKeyframe = { ...item.key, id, time: nt };
+        clip.discreteTracks[item.ch] = dedupeDiscrete([
+          ...(clip.discreteTracks[item.ch] ?? []),
+          cloned,
+        ]);
+      }
+      clip.duration = maxT;
+    }, true);
+    if (pastedIDs.size > 0) setSelectedKeyframeIDs(pastedIDs);
+    return pastedIDs.size;
+  }, [mutateActiveClip]);
+
+  const makeActiveClipSeamlessLoop = useCallback(() => {
+    let stamped = 0;
+    mutateActiveClip((clip) => {
+      stamped = makeSeamlessLoop(clip);
+    }, true);
+    return stamped;
+  }, [mutateActiveClip]);
+
+  const trimActiveClipToKeyframes = useCallback(
+    (shiftStartToZero = true) => {
+      let res = { trimmed: false, newDuration: activeClipRef.current.duration };
+      mutateActiveClip((clip) => {
+        res = trimClipToKeyframes(clip, shiftStartToZero);
+      }, true);
+      if (res.trimmed && playheadTimeRef.current > res.newDuration) {
+        emitPlayhead(res.newDuration);
+      }
+      return res;
+    },
+    [mutateActiveClip, emitPlayhead],
+  );
+
   const deleteSelectedKeyframes = useCallback(() => {
     const ids = selectedKeyframeIDs;
     if (ids.size === 0) return 0;
@@ -2619,11 +3151,25 @@ export function useAnimationController(
     (overdub: boolean) => {
       setIsPlaying(false);
       rawTakeSamplesRef.current = [];
-      rawTakeBaseClipRef.current = cloneClip(activeClipRef.current);
+      const base = cloneClip(activeClipRef.current);
+      rawTakeBaseClipRef.current = base;
       rawTakeOverdubRef.current = overdub;
       recStartPerfRef.current = performance.now();
-      recStartTimeRef.current = overdub ? playheadTimeRef.current : 0;
-      if (!overdub) emitPlayhead(0);
+      const clipEnd = base.loopOut ?? base.duration;
+      const clipStart = base.loopIn ?? 0;
+      // If playhead is already at/past the end of the clip when starting Overdub, wrap cleanly back to start
+      // so we overdub OVER the existing animation rather than appending a new tail after it!
+      let startT = overdub ? playheadTimeRef.current : 0;
+      if (overdub && startT >= clipEnd - 0.08) {
+        startT = clipStart;
+      }
+      recStartTimeRef.current = startT;
+      emitPlayhead(startT);
+      // When overdubbing an existing populated clip from inside its range, stop cleanly at clipEnd
+      // so the clip length stays locked and doesn't accidentally append past the end.
+      const hasExistingKeys = getTotalKeyframeCount(base) > 0;
+      recOverdubEndLimitRef.current =
+        overdub && hasExistingKeys && startT < clipEnd - 0.1 ? clipEnd : null;
       setSourceMode(overdub ? "overdub" : "live");
       setIsRecording(true);
     },
@@ -2633,16 +3179,24 @@ export function useAnimationController(
   const appendRecordedSample = useCallback(
     (sample: Omit<RawTakeSample, "time">) => {
       const elapsed = (performance.now() - recStartPerfRef.current) / 1000;
-      const t = recStartTimeRef.current + Math.max(0, elapsed);
+      const rawT = recStartTimeRef.current + Math.max(0, elapsed);
+      const endLimit = recOverdubEndLimitRef.current;
+      const hitEnd = endLimit !== null && rawT >= endLimit;
+      const t = hitEnd && endLimit !== null ? endLimit : rawT;
       const list = rawTakeSamplesRef.current;
-      if (list.length > 0 && t - list[list.length - 1].time < 1 / 35) return;
+      if (!hitEnd && list.length > 0 && t - list[list.length - 1].time < 1 / 35) return;
       list.push({ time: t, ...sample });
       emitPlayhead(t);
+      if (hitEnd) {
+        recOverdubEndLimitRef.current = null;
+        stopRecordingRef.current?.();
+      }
     },
     [emitPlayhead],
   );
 
   const stopRecordingAndSimplify = useCallback(() => {
+    recOverdubEndLimitRef.current = null;
     setIsRecording(false);
     const samples = rawTakeSamplesRef.current;
     const base = rawTakeBaseClipRef.current ?? activeClipRef.current;
@@ -2666,6 +3220,7 @@ export function useAnimationController(
     emitPlayhead(0);
     return getTotalKeyframeCount(simplified);
   }, [simplifyStrength, pushUndoSnapshot, replaceActiveClipInternal, emitPlayhead]);
+  stopRecordingRef.current = stopRecordingAndSimplify;
 
   const startCountdownRecord = useCallback(
     (seconds: number, overdub: boolean) => {
@@ -2880,6 +3435,12 @@ export function useAnimationController(
     jumpToEnd,
     stepFrame,
     jumpToAdjacentKeyframe,
+    jumpToAdjacentKeyframeInSelectedTrack,
+    selectAllKeyframes,
+    copySelectedKeyframes,
+    pasteKeyframesAtPlayhead,
+    makeActiveClipSeamlessLoop,
+    trimActiveClipToKeyframes,
     deleteSelectedKeyframes,
     beginRecording,
     appendRecordedSample,

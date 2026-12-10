@@ -2,6 +2,7 @@ import Foundation
 import AppKit
 import SwiftUI
 import CoreGraphics
+import Accelerate
 import Darwin
 
 public enum NDIBackgroundMode: String, CaseIterable, Identifiable, Codable, Sendable {
@@ -22,9 +23,9 @@ public enum NDIBackgroundMode: String, CaseIterable, Identifiable, Codable, Send
     }
 }
 
-/// Zero-dependency runtime NDI video sender (loads `/usr/local/lib/libndi.dylib` via `dlopen`)
-/// streaming character-only BGRA frames with transparent alpha or optional solid/chroma background.
-public final class NDISenderService: ObservableObject {
+/// Zero-dependency runtime NDI video sender (loads `libndi.dylib` via `dlopen`)
+/// streaming character-only BGRA frames with Apple Silicon Accelerate SIMD alpha unpremultiplication.
+public final class NDISenderService: ObservableObject, @unchecked Sendable {
     @Published public var isEnabled: Bool = false {
         didSet {
             if isEnabled != oldValue {
@@ -51,12 +52,12 @@ public final class NDISenderService: ObservableObject {
     public let outputWidth: Int = 1280
     public let outputHeight: Int = 720
 
-    private let ndiQueue = DispatchQueue(label: "com.2dpuppetstudio.ndi", qos: .userInitiated)
+    private let ndiQueue = DispatchQueue(label: "com.2dpuppetstudio.ndi", qos: .userInteractive)
+    private let colorSpace = CGColorSpaceCreateDeviceRGB()
     private var dylibHandle: UnsafeMutableRawPointer? = nil
     private var ndiSendInstance: UnsafeMutableRawPointer? = nil
     private var isSendingFrame: Bool = false
     private var lastFrameSubmitTime: TimeInterval = 0
-    private var bgraBuffer: [UInt8]
     private var sendBuffer: [UInt8]
 
     // NDI C ABI types matching NDI v5/v6 SDK
@@ -98,7 +99,6 @@ public final class NDISenderService: ObservableObject {
 
     public init() {
         let byteCount = outputWidth * outputHeight * 4
-        self.bgraBuffer = [UInt8](repeating: 0, count: byteCount)
         self.sendBuffer = [UInt8](repeating: 0, count: byteCount)
         loadRuntimeIfAvailable()
     }
@@ -219,41 +219,8 @@ public final class NDISenderService: ObservableObject {
         let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
         let isAlphaMode = (backgroundMode == .transparentAlpha)
 
-        bgraBuffer.withUnsafeMutableBytes { ptr in
-            guard let base = ptr.baseAddress,
-                  let ctx = CGContext(
-                    data: base,
-                    width: w,
-                    height: h,
-                    bitsPerComponent: 8,
-                    bytesPerRow: bytesPerRow,
-                    space: CGColorSpaceCreateDeviceRGB(),
-                    bitmapInfo: bitmapInfo
-                  ) else { return }
-            ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
-            ctx.draw(cgImg, in: CGRect(x: 0, y: 0, width: w, height: h))
-
-            // Convert premultiplied BGRA -> straight BGRA for clean alpha edges in NDI receivers
-            if isAlphaMode {
-                let p = base.assumingMemoryBound(to: UInt8.self)
-                let count = w * h * 4
-                var i = 0
-                while i < count {
-                    let a = Int(p[i + 3])
-                    if a == 0 {
-                        p[i] = 0; p[i + 1] = 0; p[i + 2] = 0
-                    } else if a < 255 {
-                        p[i]     = UInt8(min(255, (Int(p[i])     * 255) / a))
-                        p[i + 1] = UInt8(min(255, (Int(p[i + 1]) * 255) / a))
-                        p[i + 2] = UInt8(min(255, (Int(p[i + 2]) * 255) / a))
-                    }
-                    i += 4
-                }
-            }
-        }
-
+        // Move rasterization, hardware-SIMD vImage unpremultiply, and NDI transmission completely off @MainActor!
         isSendingFrame = true
-        sendBuffer = bgraBuffer
         ndiQueue.async { [weak self] in
             guard let self else { return }
             defer {
@@ -263,6 +230,30 @@ public final class NDISenderService: ObservableObject {
             }
             guard let inst = self.ndiSendInstance, let sendFn = self.fnSendVideoV2 else { return }
             self.sendBuffer.withUnsafeMutableBufferPointer { bufPtr in
+                guard let base = bufPtr.baseAddress,
+                      let ctx = CGContext(
+                        data: base,
+                        width: w,
+                        height: h,
+                        bitsPerComponent: 8,
+                        bytesPerRow: bytesPerRow,
+                        space: self.colorSpace,
+                        bitmapInfo: bitmapInfo
+                      ) else { return }
+                ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
+                ctx.draw(cgImg, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+                // Hardware SIMD unpremultiply (BGRA [B,G,R,A] has alpha at byte 3 -> RGBA8888 layout)
+                if isAlphaMode {
+                    var vBuf = vImage_Buffer(
+                        data: UnsafeMutableRawPointer(base),
+                        height: vImagePixelCount(h),
+                        width: vImagePixelCount(w),
+                        rowBytes: bytesPerRow
+                    )
+                    vImageUnpremultiplyData_RGBA8888(&vBuf, &vBuf, vImage_Flags(kvImageNoFlags))
+                }
+
                 var frame = NDIlibVideoFrameV2(
                     xres: Int32(w),
                     yres: Int32(h),
@@ -272,7 +263,7 @@ public final class NDISenderService: ObservableObject {
                     picture_aspect_ratio: Float(w) / Float(h),
                     frame_format_type: 1,
                     timecode: Self.timecodeSynthesize,
-                    p_data: bufPtr.baseAddress,
+                    p_data: base,
                     line_stride_in_bytes: Int32(bytesPerRow),
                     p_metadata: nil,
                     timestamp: 0

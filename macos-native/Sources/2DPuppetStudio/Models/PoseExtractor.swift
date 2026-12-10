@@ -175,16 +175,17 @@ public enum PoseExtractor {
                     ? 0.0
                     : Double(hand.fingerCurls.reduce(0, +)) / Double(hand.fingerCurls.count)
 
-                // Determine elbow pole bias (+1 anatomical outward/down, -1 flipped)
+                // Determine elbow pole bias (+1 anatomical outward/down, -1 strongly inverted)
                 var elbowPole = 1.0
                 if let ps = pShoulder, let pe = pElbow,
                    hypot(Double(pe.x - ps.x), Double(pe.y - ps.y)) > 0.025 {
                     let tdx = Double(pe.x - ps.x)
                     let tdy = Double(pe.y - ps.y)
+                    let tLen = max(0.0001, hypot(tdx, tdy))
                     let isImpossibleChickenWing = (tdy < -abs(tdx) * 0.35) || (outSign * tdx < -0.05 && tdy < 0)
                     if !(isImpossibleChickenWing && humanAnatomyConstraints > 0.35) {
-                        let poleDot = tdx * (outSign * 0.68) + tdy * 1.0
-                        elbowPole = poleDot >= -0.02 ? 1.0 : -1.0
+                        let poleDot = (tdx * (outSign * 1.0) + tdy * 0.42) / (tLen * 1.0846)
+                        elbowPole = poleDot < -0.55 ? -1.0 : 1.0
                     }
                 }
 
@@ -219,8 +220,9 @@ public enum PoseExtractor {
                 let ikX = cos(uAng) * 0.51 * uFore + cos(fAng) * 0.49 * fFore
                 let ikY = sin(uAng) * 0.51 * uFore + sin(fAng) * 0.49 * fFore
                 let wristAngle = fAng + .pi * 0.5
-                let poleDot = uDx * (outSign * 0.68) + uDy * 1.0
-                let elbowPole = poleDot >= -0.02 ? 1.0 : -1.0
+                let uLen = max(0.0001, hypot(uDx, uDy))
+                let poleDot = (uDx * (outSign * 1.0) + uDy * 0.42) / (uLen * 1.0846)
+                let elbowPole = poleDot < -0.55 ? -1.0 : 1.0
 
                 return (
                     ArmPose(

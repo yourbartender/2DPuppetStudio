@@ -45,6 +45,7 @@ import {
   setScalarKeyframe,
   subTrackForStageSlot,
   type AnimationController,
+  type AnimationGroupID,
   type PuppetPose,
 } from "@/lib/animationModel";
 import { sendNdiRgbaFrame, type NdiBackgroundMode } from "@/lib/oscBridge";
@@ -295,16 +296,11 @@ function buildEffectiveFrameAndRigFromPose(
     const wy = sh.y + arm.ikY * armSpanNorm;
     const wrIdx = isLeft ? 15 : 16;
     const elIdx = isLeft ? 13 : 14;
-    const outSign = isLeft ? -1 : 1;
     poseLandmarks[wrIdx] = { x: wx, y: wy, z: 0, visibility: 1 };
-    poseLandmarks[elIdx] = {
-      x: (sh.x + wx) * 0.5 + (outSign * 0.04 * arm.elbowPole) / frameAspect,
-      y: (sh.y + wy) * 0.5 + 0.05,
-      z: 0,
-      visibility: 1,
-    };
     poseJointFresh[wrIdx] = true;
-    poseJointFresh[elIdx] = true;
+    // Do NOT inject a synthetic midpoint poseElbow landmark (it creates a hard flip singularity near the hip).
+    // Let solveTwoBoneIKElbow use the continuous human-physics pole + elbowPoleBias directly.
+    poseJointFresh[elIdx] = false;
 
     const lms: Landmark[] = Array.from({ length: 21 }, () => ({ x: wx, y: wy, z: 0 }));
     hands.push({
@@ -319,6 +315,7 @@ function buildEffectiveFrameAndRigFromPose(
       pinch: 0,
       isGhost: false,
       returnToRestBlend: 0,
+      elbowPoleBias: arm.elbowPole,
     });
   };
   addArm(true, pose.leftArm);
@@ -405,14 +402,32 @@ function buildEffectiveFrameAndRigFromPose(
   const nextRot = { ...rig.partRotationOffset };
   const nextOffX = { ...rig.partOffsetX };
   const nextOffY = { ...rig.partOffsetY };
-  for (const [slot, deg] of Object.entries(pose.partFkRotDeg)) {
-    if (deg) nextRot[slot as PuppetPartSlot] = (nextRot[slot as PuppetPartSlot] ?? 0) + deg;
+  const addMirrorHand = (slot: PuppetPartSlot): PuppetPartSlot[] =>
+    slot === "leftHand"
+      ? ["leftHand", "leftHandBack"]
+      : slot === "rightHand"
+        ? ["rightHand", "rightHandBack"]
+        : [slot];
+  for (const [rawSlot, deg] of Object.entries(pose.partFkRotDeg)) {
+    if (deg !== undefined && deg !== 0) {
+      for (const s of addMirrorHand(rawSlot as PuppetPartSlot)) {
+        nextRot[s] = (nextRot[s] ?? 0) + deg;
+      }
+    }
   }
-  for (const [slot, ox] of Object.entries(pose.partOffsetX)) {
-    if (ox) nextOffX[slot as PuppetPartSlot] = (nextOffX[slot as PuppetPartSlot] ?? 0) + ox;
+  for (const [rawSlot, ox] of Object.entries(pose.partOffsetX)) {
+    if (ox !== undefined && ox !== 0) {
+      for (const s of addMirrorHand(rawSlot as PuppetPartSlot)) {
+        nextOffX[s] = (nextOffX[s] ?? 0) + ox;
+      }
+    }
   }
-  for (const [slot, oy] of Object.entries(pose.partOffsetY)) {
-    if (oy) nextOffY[slot as PuppetPartSlot] = (nextOffY[slot as PuppetPartSlot] ?? 0) + oy;
+  for (const [rawSlot, oy] of Object.entries(pose.partOffsetY)) {
+    if (oy !== undefined && oy !== 0) {
+      for (const s of addMirrorHand(rawSlot as PuppetPartSlot)) {
+        nextOffY[s] = (nextOffY[s] ?? 0) + oy;
+      }
+    }
   }
 
   const effectiveRig: PuppetRigState = {
@@ -576,8 +591,14 @@ export function PuppetStageCanvas({
     startY: number;
     origOffX: number;
     origOffY: number;
+    mode: "stagePan" | "recordRoot" | "animateRoot";
+    startRootX: number;
+    startRootY: number;
+    didPushUndo: boolean;
     moved: boolean;
   } | null>(null);
+  const liveRecordRootOffsetRef = useRef<Point>({ x: 0, y: 0 });
+  const stageDragActiveDuringRecRef = useRef<boolean>(false);
   const latestLayoutRef = useRef<StageLayoutResult | null>(null);
 
   const storeRef = useRef(store);
@@ -656,10 +677,45 @@ export function PuppetStageCanvas({
         const st = storeRef.current;
         const aCtrl = animRef.current;
 
-        // Sample live camera into Animation Timeline when recording!
-        if (aCtrl?.isRecording) {
-          const extracted = extractPoseFromFrame(frameRef.current, calRef.current, st.rig);
-          aCtrl.appendRecordedSample(extracted);
+        // Sample live camera + live on-screen puppet drag into Animation Timeline when recording!
+        const liveExtracted =
+          aCtrl?.isRecording || aCtrl?.sourceMode === "overdub"
+            ? extractPoseFromFrame(frameRef.current, calRef.current, st.rig)
+            : null;
+
+        if (aCtrl?.isRecording && liveExtracted) {
+          const tRec = aCtrl.playheadTimeRef.current;
+          const baseTlPose =
+            aCtrl.sourceMode === "overdub" ? evaluateClipAt(aCtrl.activeClip, tRec) : null;
+          const samplePose: PuppetPose = {
+            ...liveExtracted.pose,
+          };
+          let trackedStageDragRoot = false;
+          if (stageDragActiveDuringRecRef.current) {
+            // Stage drag directly drives rootX / rootY (replaces rather than adding on top of old/camera root!)
+            samplePose.rootX = liveRecordRootOffsetRef.current.x;
+            samplePose.rootY = liveRecordRootOffsetRef.current.y;
+            trackedStageDragRoot = true;
+          } else if (baseTlPose && !liveExtracted.trackedFace) {
+            // Before the user touches the puppet during camera-off overdub, preserve current timeline root
+            samplePose.rootX = baseTlPose.rootX;
+            samplePose.rootY = baseTlPose.rootY;
+          }
+          aCtrl.appendRecordedSample({
+            pose: samplePose,
+            trackedFace: liveExtracted.trackedFace,
+            trackedLeftArm: liveExtracted.trackedLeftArm,
+            trackedRightArm: liveExtracted.trackedRightArm,
+            trackedLegs: liveExtracted.trackedLegs,
+            trackedStageDragRoot,
+          });
+        } else if (
+          stageDragActiveDuringRecRef.current ||
+          liveRecordRootOffsetRef.current.x !== 0 ||
+          liveRecordRootOffsetRef.current.y !== 0
+        ) {
+          stageDragActiveDuringRecRef.current = false;
+          liveRecordRootOffsetRef.current = { x: 0, y: 0 };
         }
 
         const isTimelinePose =
@@ -675,10 +731,11 @@ export function PuppetStageCanvas({
         const buildOverridesForPose = (
           clip: AnimationController["activeClip"],
           pose: PuppetPose,
+          forceRootOffset = false,
         ): TimelinePoseOverrides => {
           const ov: TimelinePoseOverrides = {};
           const has = (ch: string) => (clip.scalarTracks[ch]?.length ?? 0) > 0;
-          if (has(CH.rootX) || has(CH.rootY)) {
+          if (forceRootOffset || has(CH.rootX) || has(CH.rootY)) {
             ov.rootOffset = { x: pose.rootX, y: pose.rootY };
           }
           if (has(CH.torsoRoll)) {
@@ -700,20 +757,44 @@ export function PuppetStageCanvas({
         if (isTimelinePose && aCtrl) {
           const t = aCtrl.playheadTimeRef.current;
           const tlPose = evaluateClipAt(aCtrl.activeClip, t);
-          const resolvedPose =
-            aCtrl.sourceMode === "overdub"
-              ? blendPoses(
-                  extractPoseFromFrame(frameRef.current, calRef.current, st.rig).pose,
-                  tlPose,
-                  getArmedGroupSet(aCtrl.activeClip),
-                )
-              : tlPose;
+          let resolvedPose: PuppetPose;
+          if (aCtrl.sourceMode === "overdub" && liveExtracted) {
+            // Only blend armed groups that are ACTUALLY tracked by camera right now —
+            // so camera-off overdub keeps playing the entire existing animation underneath!
+            const armed = getArmedGroupSet(aCtrl.activeClip);
+            const liveActiveGroups = new Set<AnimationGroupID>();
+            if (armed.has("bodyRoot") && liveExtracted.trackedFace) liveActiveGroups.add("bodyRoot");
+            if (armed.has("headFace") && liveExtracted.trackedFace) liveActiveGroups.add("headFace");
+            if (armed.has("leftArm") && liveExtracted.trackedLeftArm) liveActiveGroups.add("leftArm");
+            if (armed.has("rightArm") && liveExtracted.trackedRightArm) liveActiveGroups.add("rightArm");
+            if (armed.has("leftLeg") && liveExtracted.trackedLegs) liveActiveGroups.add("leftLeg");
+            if (armed.has("rightLeg") && liveExtracted.trackedLegs) liveActiveGroups.add("rightLeg");
+            resolvedPose =
+              liveActiveGroups.size > 0
+                ? blendPoses(liveExtracted.pose, tlPose, liveActiveGroups)
+                : { ...tlPose };
+          } else {
+            resolvedPose = tlPose;
+          }
+          const isOverdubStageDragging =
+            aCtrl.isRecording && stageDragActiveDuringRecRef.current;
+          if (isOverdubStageDragging) {
+            resolvedPose = {
+              ...resolvedPose,
+              rootX: liveRecordRootOffsetRef.current.x,
+              rootY: liveRecordRootOffsetRef.current.y,
+            };
+          }
           const built = buildEffectiveFrameAndRigFromPose(resolvedPose, st.rig, calRef.current);
           activeFrame = built.frame;
           effectiveRig = built.rig;
           activeTimeSec = t;
           snapToPose = true;
-          timelineOverrides = buildOverridesForPose(aCtrl.activeClip, resolvedPose);
+          timelineOverrides = buildOverridesForPose(
+            aCtrl.activeClip,
+            resolvedPose,
+            isOverdubStageDragging,
+          );
           // Snap smoothing state directly to timeline pose for crisp zero-lag scrubbing
           const s = animStateRef.current;
           s.smoothHeadX = resolvedPose.headX;
@@ -744,6 +825,15 @@ export function PuppetStageCanvas({
               ? animStateRef.current.lastFrame
               : frameRef.current;
           activeTimeSec = isFrozenNow ? animStateRef.current.frozenTimeSec : nowMs / 1000;
+          if (aCtrl?.isRecording && stageDragActiveDuringRecRef.current) {
+            const dragR = liveRecordRootOffsetRef.current;
+            timelineOverrides = {
+              rootOffset: {
+                x: dragR.x,
+                y: dragR.y,
+              },
+            };
+          }
         }
 
         const isFrozenNow =
@@ -1126,17 +1216,39 @@ export function PuppetStageCanvas({
     return false;
   };
 
-  // Stage background pointer handlers (pan & click-to-select)
+  // Stage background pointer handlers (pan, click-to-select, OR direct left-to-right puppet movement recording!)
   const handleStagePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     setContextMenu(null);
     setIkMenuOpen(false);
     if (e.button !== 0) return;
     (e.target as HTMLElement).setPointerCapture(e.pointerId);
+    const aCtrl = animRef.current;
+    const isRec = Boolean(aCtrl?.isRecording);
+    const isAnimShiftRoot = Boolean(aCtrl && aCtrl.stageEditMode === "animate" && e.shiftKey);
+    const curPose =
+      aCtrl && (isAnimShiftRoot || (isRec && aCtrl.sourceMode === "overdub"))
+        ? evaluateClipAt(aCtrl.activeClip, aCtrl.playheadTimeRef.current)
+        : null;
+    let initRootX = curPose?.rootX ?? 0;
+    let initRootY = curPose?.rootY ?? 0;
+    if (isRec) {
+      if (stageDragActiveDuringRecRef.current) {
+        initRootX = liveRecordRootOffsetRef.current.x;
+        initRootY = liveRecordRootOffsetRef.current.y;
+      } else {
+        liveRecordRootOffsetRef.current = { x: initRootX, y: initRootY };
+        stageDragActiveDuringRecRef.current = true;
+      }
+    }
     panDragRef.current = {
       startX: e.clientX,
       startY: e.clientY,
       origOffX: store.rig.stageOffsetX,
       origOffY: store.rig.stageOffsetY,
+      mode: isRec ? "recordRoot" : isAnimShiftRoot ? "animateRoot" : "stagePan",
+      startRootX: initRootX,
+      startRootY: initRootY,
+      didPushUndo: false,
       moved: false,
     };
   };
@@ -1144,21 +1256,80 @@ export function PuppetStageCanvas({
   const handleStagePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const pan = panDragRef.current;
     if (!pan) return;
+    // If recording just started mid-drag (e.g. countdown finished while user was already holding the character),
+    // seamlessly switch from stagePan to recordRoot!
+    const aCtrlNow = animRef.current;
+    if (pan.mode === "stagePan" && aCtrlNow?.isRecording) {
+      const curPose =
+        aCtrlNow.sourceMode === "overdub"
+          ? evaluateClipAt(aCtrlNow.activeClip, aCtrlNow.playheadTimeRef.current)
+          : null;
+      const sx = stageDragActiveDuringRecRef.current
+        ? liveRecordRootOffsetRef.current.x
+        : (curPose?.rootX ?? 0);
+      const sy = stageDragActiveDuringRecRef.current
+        ? liveRecordRootOffsetRef.current.y
+        : (curPose?.rootY ?? 0);
+      pan.mode = "recordRoot";
+      pan.startX = e.clientX;
+      pan.startY = e.clientY;
+      pan.startRootX = sx;
+      pan.startRootY = sy;
+      liveRecordRootOffsetRef.current = { x: sx, y: sy };
+      stageDragActiveDuringRecRef.current = true;
+    }
     const dx = e.clientX - pan.startX;
     const dy = e.clientY - pan.startY;
     if (!pan.moved && Math.hypot(dx, dy) > 4) {
       pan.moved = true;
     }
     if (pan.moved) {
-      const nx = pan.origOffX + dx / Math.max(0.25, zoom);
-      const ny = pan.origOffY + dy / Math.max(0.25, zoom);
-      store.updateRig((p) => ({ ...p, stageOffsetX: nx, stageOffsetY: ny }), false);
+      const dsX = dx / Math.max(0.25, zoom);
+      const dsY = dy / Math.max(0.25, zoom);
+      const unitX = Math.max(24, stageSize.w * 0.16);
+      const unitY = Math.max(24, stageSize.h * 0.14);
+      if (pan.mode === "recordRoot") {
+        // Live stage drag while recording -> records left-to-right / up-and-down movement directly into root.x/root.y!
+        const rx = clamp(pan.startRootX + dsX / unitX, -12, 12);
+        const ry = clamp(pan.startRootY + dsY / unitY, -12, 12);
+        liveRecordRootOffsetRef.current = { x: rx, y: ry };
+        stageDragActiveDuringRecRef.current = true;
+        const pt = localPointer(e.clientX, e.clientY);
+        setDragHud({
+          text: `Rec Move ${Math.round(rx * unitX)}, ${Math.round(ry * unitY)} px`,
+          x: pt.x,
+          y: pt.y,
+        });
+      } else if (pan.mode === "animateRoot" && animRef.current) {
+        const aCtrl = animRef.current;
+        const t = aCtrl.playheadTimeRef.current;
+        const rx = clamp(pan.startRootX + dsX / unitX, -12, 12);
+        const ry = clamp(pan.startRootY + dsY / unitY, -12, 12);
+        const recordUndo = !pan.didPushUndo;
+        pan.didPushUndo = true;
+        if (aCtrl.sourceMode === "live") aCtrl.setSourceMode("timeline");
+        aCtrl.mutateActiveClip((clip) => {
+          setScalarKeyframe(clip, CH.rootX, t, rx, "easeInOut", true);
+          setScalarKeyframe(clip, CH.rootY, t, ry, "easeInOut", true);
+        }, recordUndo);
+        const pt = localPointer(e.clientX, e.clientY);
+        setDragHud({
+          text: `Key Body Move ${Math.round(rx * unitX)}, ${Math.round(ry * unitY)} px`,
+          x: pt.x,
+          y: pt.y,
+        });
+      } else {
+        const nx = pan.origOffX + dsX;
+        const ny = pan.origOffY + dsY;
+        store.updateRig((p) => ({ ...p, stageOffsetX: nx, stageOffsetY: ny }), false);
+      }
     }
   };
 
   const handleStagePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const pan = panDragRef.current;
     panDragRef.current = null;
+    setDragHud(null);
     if (pan && !pan.moved && canEditParts) {
       selectBodyPartAt(localPointer(e.clientX, e.clientY));
     }
@@ -2098,8 +2269,8 @@ export function PuppetStageCanvas({
                       const dyStage = stagePt.y - drag.startStagePt.y;
                       const unitX = Math.max(24, stageSize.w * 0.16);
                       const unitY = Math.max(24, stageSize.h * 0.14);
-                      const nextRootX = clamp(drag.startRootX + dxStage / unitX, -4.5, 4.5);
-                      const nextRootY = clamp(drag.startRootY + dyStage / unitY, -4.5, 4.5);
+                      const nextRootX = clamp(drag.startRootX + dxStage / unitX, -12.0, 12.0);
+                      const nextRootY = clamp(drag.startRootY + dyStage / unitY, -12.0, 12.0);
                       anim.mutateActiveClip((clip) => {
                         setScalarKeyframe(clip, CH.rootX, t, nextRootX, "easeInOut", true);
                         setScalarKeyframe(clip, CH.rootY, t, nextRootY, "easeInOut", true);
@@ -2125,20 +2296,19 @@ export function PuppetStageCanvas({
                       -1.35,
                       1.35,
                     );
-                    // Compute natural 2-bone elbow -> wrist forearm direction so hand/paw rotates along the IK chain!
+                    // Compute natural smooth 2-bone elbow -> wrist forearm direction matching stage IK 1:1 (zero snap!)
                     const isLeft = drag.kind === "leftHand" || drag.kind === "leftFoot";
-                    const distNorm = Math.max(0.05, Math.hypot(ikX, ikY));
-                    const clampedD = Math.min(0.98, distNorm);
-                    const baseAng = Math.atan2(ikY, ikX);
-                    const bend = Math.acos(clamp(clampedD, -1, 1));
-                    const outSign = isLeft ? -1 : 1;
-                    // Pick anatomical outward/downward elbow bend
-                    const elPlus = { x: Math.cos(baseAng + bend) * 0.51, y: Math.sin(baseAng + bend) * 0.51 };
-                    const elMinus = { x: Math.cos(baseAng - bend) * 0.51, y: Math.sin(baseAng - bend) * 0.51 };
-                    const mid = { x: ikX * 0.5, y: ikY * 0.5 };
-                    const dotPlus = (elPlus.x - mid.x) * (outSign * 0.68) + (elPlus.y - mid.y);
-                    const dotMinus = (elMinus.x - mid.x) * (outSign * 0.68) + (elMinus.y - mid.y);
-                    const chosenElbow = dotPlus >= dotMinus ? elPlus : elMinus;
+                    const chosenElbow = solveTwoBoneIKElbow(
+                      { x: 0, y: 0 },
+                      { x: ikX, y: ikY },
+                      0.51,
+                      0.49,
+                      isLeft,
+                      store.rig.humanAnatomyConstraints,
+                      null,
+                      null,
+                      1,
+                    );
                     const foreAngle = Math.atan2(ikY - chosenElbow.y, ikX - chosenElbow.x) + Math.PI * 0.5;
 
                     anim.mutateActiveClip((clip) => {
@@ -2291,6 +2461,17 @@ export function PuppetStageCanvas({
             className="pointer-events-none absolute z-50 rounded-md border border-cyan-400/40 bg-black/85 px-2 py-1 font-mono text-[10.5px] font-semibold text-white shadow-xl"
           >
             {dragHud.text}
+          </div>
+        )}
+
+        {/* Live Recording Stage Drag Banner */}
+        {anim?.isRecording && !cleanFeed && (
+          <div className="pointer-events-none absolute bottom-3 left-1/2 z-40 flex -translate-x-1/2 items-center gap-2 rounded-full border border-red-500/60 bg-black/80 px-3.5 py-1.5 text-[11px] font-semibold text-red-200 shadow-lg backdrop-blur">
+            <span className="h-2 w-2 animate-pulse rounded-full bg-red-500" />
+            <span>
+              {anim.sourceMode === "overdub" ? "Overdub Recording" : "Recording"} — Drag anywhere on
+              stage to move character
+            </span>
           </div>
         )}
 
@@ -2522,9 +2703,10 @@ function FreeTransformOverlaySVG({
 // ── Exact 1:1 Port of PuppetStudioView.swift Unified Stage Layout Engine ───
 
 interface ArmSmoothEntry {
-  shoulder: Point;
-  elbow: Point;
-  wrist: Point;
+  /** Shoulder-relative offsets so moving the torso/body NEVER lags the arms behind! */
+  clavicleShift: Point;
+  elbowRel: Point;
+  wristRel: Point;
   angle: number;
 }
 
@@ -2680,18 +2862,19 @@ function solveTwoBoneIKElbow(
   anatomyConstraints: number,
   poseShoulder: Point | null,
   poseElbow: Point | null,
+  elbowPoleBias = 1,
 ): Point {
   const dx = targetWrist.x - shoulder.x;
   const dy = targetWrist.y - shoulder.y;
-  const rawDist = Math.max(1, Math.hypot(dx, dy));
+  const rawDist = Math.max(1e-4, Math.hypot(dx, dy));
   const constraintLimit = 0.99 - anatomyConstraints * 0.04;
   const maxReach = (len1 + len2) * constraintLimit;
-  const minReach = Math.abs(len1 - len2) + 4;
+  const minReach = Math.abs(len1 - len2) + Math.min(4, (len1 + len2) * 0.04);
   const d = clamp(rawDist, minReach, maxReach);
 
   const baseAngle = Math.atan2(dy, dx);
   const cosA = clamp(
-    (len1 * len1 + d * d - len2 * len2) / Math.max(1e-4, 2 * len1 * d),
+    (len1 * len1 + d * d - len2 * len2) / Math.max(1e-6, 2 * len1 * d),
     -1,
     1,
   );
@@ -2706,19 +2889,14 @@ function solveTwoBoneIKElbow(
     y: shoulder.y + Math.sin(baseAngle - bendAngle) * len1,
   };
 
+  // Human-physics outward-biased elbow pole: (outSign * 1.0, +0.42).
+  // Places the natural resting/hip/chest/belly zone (0°..135°) deep inside one continuous outward bend,
+  // and places the smooth 3D humeral-roll transition at ~157° (lifting the arm toward horizontal).
   const outSign = isLeftArm ? -1 : 1;
-  const clampedWrist: Point = {
-    x: shoulder.x + Math.cos(baseAngle) * d,
-    y: shoulder.y + Math.sin(baseAngle) * d,
-  };
-  const midPt: Point = {
-    x: (shoulder.x + clampedWrist.x) * 0.5,
-    y: (shoulder.y + clampedWrist.y) * 0.5,
-  };
-  const poleDir: Point = { x: outSign * 0.68, y: 1.0 };
-  const poleDotPlus = (ptPlus.x - midPt.x) * poleDir.x + (ptPlus.y - midPt.y) * poleDir.y;
-  const poleDotMinus = (ptMinus.x - midPt.x) * poleDir.x + (ptMinus.y - midPt.y) * poleDir.y;
-  const anatomicalChoice = poleDotPlus >= poleDotMinus ? ptPlus : ptMinus;
+  const pLen = Math.hypot(1.0, 0.42);
+  const bias = clamp(Number.isFinite(elbowPoleBias) ? elbowPoleBias : 1, -1, 1);
+  let poleX = ((outSign * 1.0) / pLen) * (Math.abs(bias) < 0.05 ? 1 : bias);
+  let poleY = (0.42 / pLen) * (Math.abs(bias) < 0.05 ? 1 : bias);
 
   if (
     poseShoulder &&
@@ -2730,15 +2908,37 @@ function solveTwoBoneIKElbow(
     const isChickenWing =
       trackDirY < -Math.abs(trackDirX) * 0.35 ||
       (outSign * trackDirX < -24 && trackDirY < 0);
-    if (isChickenWing && anatomyConstraints > 0.35) {
-      return anatomicalChoice;
+    if (!(isChickenWing && anatomyConstraints > 0.35)) {
+      const tLen = Math.max(1e-4, Math.hypot(trackDirX, trackDirY));
+      const tx = trackDirX / tLen;
+      const ty = trackDirY / tLen;
+      const anatW = clamp(anatomyConstraints * 0.35, 0, 0.35);
+      const bx = tx * (1 - anatW) + poleX * anatW;
+      const by = ty * (1 - anatW) + poleY * anatW;
+      const bLen = Math.hypot(bx, by);
+      if (bLen > 1e-4) {
+        poleX = bx / bLen;
+        poleY = by / bLen;
+      }
     }
-    const dotPlus = (ptPlus.x - shoulder.x) * trackDirX + (ptPlus.y - shoulder.y) * trackDirY;
-    const dotMinus = (ptMinus.x - shoulder.x) * trackDirX + (ptMinus.y - shoulder.y) * trackDirY;
-    return dotPlus >= dotMinus ? ptPlus : ptMinus;
   }
 
-  return anatomicalChoice;
+  // Smooth C1 Hermite transition across the pole chord (simulates 3D humeral rotation + 2D foreshortening)
+  // so the elbow NEVER teleports/snaps between ptPlus and ptMinus.
+  const chX = ptPlus.x - ptMinus.x;
+  const chY = ptPlus.y - ptMinus.y;
+  const chLen = Math.hypot(chX, chY);
+  if (chLen < 1e-5) {
+    return ptPlus;
+  }
+  const s = (chX * poleX + chY * poleY) / chLen;
+  const transitionBand = 0.45;
+  const u = clamp((s + transitionBand) / (2 * transitionBand), 0, 1);
+  const wPlus = u * u * (3 - 2 * u);
+  return {
+    x: ptMinus.x + chX * wPlus,
+    y: ptMinus.y + chY * wPlus,
+  };
 }
 
 function buildLimbSegmentPart(
@@ -3623,17 +3823,33 @@ function computeStageLayout(
         restHipOffsetX = (hx - neckMountUV.x) * torsoW;
       }
 
+      // Smart Grounded Feet:
+      // - When Pin Feet is ON: feet stay 100% planted for in-place squats, hip sways & jumps (within natural stride),
+      //   and smoothly glide underneath the character on the floor line when moving horizontally across the stage
+      //   so legs never stretch and drag behind!
+      // - When Pin Feet is OFF: feet follow body X & Y freely (flying, floating, custom foot-IK walks).
+      const totalHorizMoveX = torsoChainMove.x + pelvisChainMove.x + moveX;
+      const maxPlantedStrideX = (thighLen + shinLen) * 0.32;
+      const strideU = clamp(
+        (Math.abs(totalHorizMoveX) - maxPlantedStrideX * 0.7) /
+          Math.max(1, maxPlantedStrideX * 0.8),
+        0,
+        1,
+      );
+      const strideFollow = strideU * strideU * (3 - 2 * strideU);
       const groundedAnkleStage: Point = rig.pinFeetToGround
         ? {
-            x: baseStageOriginX + restHipOffsetX + sideSign * thighLen * 0.08,
+            x:
+              baseStageOriginX +
+              totalHorizMoveX * strideFollow +
+              restHipOffsetX +
+              sideSign * thighLen * 0.08,
             y: groundAnkleY,
           }
         : {
             x:
               baseStageOriginX +
-              torsoChainMove.x +
-              pelvisChainMove.x +
-              moveX +
+              totalHorizMoveX +
               restHipOffsetX +
               sideSign * thighLen * 0.08,
             y: groundAnkleY + torsoChainMove.y + pelvisChainMove.y + resolvedMoveY,
@@ -3673,21 +3889,26 @@ function computeStageLayout(
           x: side.hipStage.x + Math.cos(baseAng - bend) * thighLen,
           y: side.hipStage.y + Math.sin(baseAng - bend) * thighLen,
         };
-        const mid: Point = {
-          x: (side.hipStage.x + clampedAnkle.x) * 0.5,
-          y: (side.hipStage.y + clampedAnkle.y) * 0.5,
+        const chX = pPlus.x - pMinus.x;
+        const chY = pPlus.y - pMinus.y;
+        const chLen = Math.hypot(chX, chY);
+        const kLen = Math.hypot(1.0, 0.15);
+        const s = chLen > 1e-4 ? (chX * (sideSign / kLen) + chY * (0.15 / kLen)) / chLen : 1;
+        const u = clamp((s + 0.35) / 0.7, 0, 1);
+        const wPlus = u * u * (3 - 2 * u);
+        const chosenKnee: Point = {
+          x: pMinus.x + chX * wPlus,
+          y: pMinus.y + chY * wPlus,
         };
-        const dotPlus = (pPlus.x - mid.x) * sideSign + (pPlus.y - mid.y) * 0.15;
-        const dotMinus = (pMinus.x - mid.x) * sideSign + (pMinus.y - mid.y) * 0.15;
-        const chosenKnee = dotPlus >= dotMinus ? pPlus : pMinus;
         const aDx = clampedAnkle.x - chosenKnee.x;
         const aDy = clampedAnkle.y - chosenKnee.y;
         const aDist = Math.max(1, Math.hypot(aDx, aDy));
+        const clampedShin = Math.min(aDist, shinLen);
         return {
           knee: chosenKnee,
           ankle: {
-            x: chosenKnee.x + (aDx / aDist) * shinLen,
-            y: chosenKnee.y + (aDy / aDist) * shinLen,
+            x: chosenKnee.x + (aDx / aDist) * clampedShin,
+            y: chosenKnee.y + (aDy / aDist) * clampedShin,
           },
         };
       };
@@ -4135,13 +4356,17 @@ function computeStageLayout(
           rig.humanAnatomyConstraints,
           pShoulder,
           pElbow,
+          trackedHand.elbowPoleBias ?? 1,
         );
         const fDx = desiredWrist.x - targetElbow.x;
         const fDy = desiredWrist.y - targetElbow.y;
         const fDist = Math.max(1, Math.hypot(fDx, fDy));
+        // Keep wrist glued to desiredWrist during smooth 2D foreshortening across the humeral roll band,
+        // while still clamping to effFore when reaching beyond max arm extension.
+        const clampedFore = Math.min(fDist, effFore);
         targetWrist = {
-          x: targetElbow.x + (fDx / fDist) * effFore,
-          y: targetElbow.y + (fDy / fDist) * effFore,
+          x: targetElbow.x + (fDx / fDist) * clampedFore,
+          y: targetElbow.y + (fDy / fDist) * clampedFore,
         };
       } else {
         const effOneLen = onePieceLen * stretchFactor;
@@ -4194,37 +4419,58 @@ function computeStageLayout(
       }
     }
 
-    // Gentle stage damping on arm joints so untracked / resting arms never jitter
+    // Smooth shoulder-RELATIVE arm offsets so arms stay 100% locked to moving torso/body with ZERO lag!
     if (updateSmoothing) {
       const prev = side.isLeft ? anim.smoothArmL : anim.smoothArmR;
-      const a = activelyTracked ? 0.34 : 0.14;
+      const a = activelyTracked ? 0.42 : 0.24;
+      const curClav: Point = {
+        x: targetShoulder.x - side.shoulderStage.x,
+        y: targetShoulder.y - side.shoulderStage.y,
+      };
+      const curElRel: Point = {
+        x: targetElbow.x - targetShoulder.x,
+        y: targetElbow.y - targetShoulder.y,
+      };
+      const curWrRel: Point = {
+        x: targetWrist.x - targetShoulder.x,
+        y: targetWrist.y - targetShoulder.y,
+      };
       const nextSmooth: ArmSmoothEntry = prev
         ? {
-            shoulder: {
-              x: lerp(prev.shoulder.x, targetShoulder.x, a),
-              y: lerp(prev.shoulder.y, targetShoulder.y, a),
+            clavicleShift: {
+              x: lerp(prev.clavicleShift.x, curClav.x, a),
+              y: lerp(prev.clavicleShift.y, curClav.y, a),
             },
-            elbow: {
-              x: lerp(prev.elbow.x, targetElbow.x, a),
-              y: lerp(prev.elbow.y, targetElbow.y, a),
+            elbowRel: {
+              x: lerp(prev.elbowRel.x, curElRel.x, a),
+              y: lerp(prev.elbowRel.y, curElRel.y, a),
             },
-            wrist: {
-              x: lerp(prev.wrist.x, targetWrist.x, a),
-              y: lerp(prev.wrist.y, targetWrist.y, a),
+            wristRel: {
+              x: lerp(prev.wristRel.x, curWrRel.x, a),
+              y: lerp(prev.wristRel.y, curWrRel.y, a),
             },
             angle: lerpAngle(prev.angle, targetHandAngle, a),
           }
         : {
-            shoulder: targetShoulder,
-            elbow: targetElbow,
-            wrist: targetWrist,
+            clavicleShift: curClav,
+            elbowRel: curElRel,
+            wristRel: curWrRel,
             angle: targetHandAngle,
           };
       if (side.isLeft) anim.smoothArmL = nextSmooth;
       else anim.smoothArmR = nextSmooth;
-      targetShoulder = nextSmooth.shoulder;
-      targetElbow = nextSmooth.elbow;
-      targetWrist = nextSmooth.wrist;
+      targetShoulder = {
+        x: side.shoulderStage.x + nextSmooth.clavicleShift.x,
+        y: side.shoulderStage.y + nextSmooth.clavicleShift.y,
+      };
+      targetElbow = {
+        x: targetShoulder.x + nextSmooth.elbowRel.x,
+        y: targetShoulder.y + nextSmooth.elbowRel.y,
+      };
+      targetWrist = {
+        x: targetShoulder.x + nextSmooth.wristRel.x,
+        y: targetShoulder.y + nextSmooth.wristRel.y,
+      };
       targetHandAngle = nextSmooth.angle;
     }
 

@@ -2,6 +2,7 @@ import Foundation
 import AppKit
 import AVFoundation
 import CoreImage
+import Metal
 import Vision
 import CoreMedia
 import Combine
@@ -76,7 +77,17 @@ public final class HolisticTracker: NSObject, ObservableObject, @unchecked Senda
     private let videoOutput = AVCaptureVideoDataOutput()
     private let oscClient = OSCClient()
     private let smoother = LandmarkSmoother(enabled: true, minCutoff: 16.0, beta: 3.2)
-    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private let ciContext: CIContext = {
+        let opts: [CIContextOption: Any] = [
+            .useSoftwareRenderer: false,
+            .cacheIntermediates: false,
+            .priorityRequestLow: false
+        ]
+        if let mtl = MTLCreateSystemDefaultDevice() {
+            return CIContext(mtlDevice: mtl, options: opts)
+        }
+        return CIContext(options: opts)
+    }()
 
     private var mediaPlayer: AVPlayer? = nil
     private var mediaVideoOutput: AVPlayerItemVideoOutput? = nil
@@ -198,6 +209,7 @@ public final class HolisticTracker: NSObject, ObservableObject, @unchecked Senda
         let p = currentSettings.oneEuroParams
         smoother.setParams(enabled: p.enabled, minCutoff: p.minCutoff, beta: p.beta)
         refreshCameras()
+        prewarmVisionModels()
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(onDeviceChanged),
@@ -238,6 +250,50 @@ public final class HolisticTracker: NSObject, ObservableObject, @unchecked Senda
         guard let data,
               let decoded = try? JSONDecoder().decode(FaceCalibrationBaseline.self, from: data) else { return nil }
         return decoded
+    }
+
+    /// Pre-compiles Apple Vision Neural Engine / CoreML graphs on a background queue at startup
+    /// so starting the camera on Apple Silicon (M-series) hits full FPS on frame 1 with zero cold-start hitch.
+    private func prewarmVisionModels() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            var pb: CVPixelBuffer? = nil
+            let attrs: [CFString: Any] = [
+                kCVPixelBufferIOSurfacePropertiesKey: [:],
+                kCVPixelBufferMetalCompatibilityKey: true
+            ]
+            guard CVPixelBufferCreate(
+                kCFAllocatorDefault,
+                64,
+                64,
+                kCVPixelFormatType_32BGRA,
+                attrs as CFDictionary,
+                &pb
+            ) == kCVReturnSuccess, let dummy = pb else { return }
+            let group = DispatchGroup()
+            group.enter()
+            self.handQueue.async { [weak self] in
+                if let req = self?.handRequest {
+                    try? VNImageRequestHandler(cvPixelBuffer: dummy, orientation: .up, options: [:]).perform([req])
+                }
+                group.leave()
+            }
+            group.enter()
+            self.faceQueue.async { [weak self] in
+                if let req = self?.faceRequest {
+                    try? VNImageRequestHandler(cvPixelBuffer: dummy, orientation: .up, options: [:]).perform([req])
+                }
+                group.leave()
+            }
+            group.enter()
+            self.poseQueue.async { [weak self] in
+                if let req = self?.poseRequest {
+                    try? VNImageRequestHandler(cvPixelBuffer: dummy, orientation: .up, options: [:]).perform([req])
+                }
+                group.leave()
+            }
+            group.wait()
+        }
     }
 
     /// Hands-free countdown (5s min, 10s default) so the user has time to step back and adjust their neutral / A-pose before calibrating.
@@ -553,7 +609,9 @@ public final class HolisticTracker: NSObject, ObservableObject, @unchecked Senda
         var pb: CVPixelBuffer? = nil
         let attrs: [CFString: Any] = [
             kCVPixelBufferCGImageCompatibilityKey: true,
-            kCVPixelBufferCGBitmapContextCompatibilityKey: true
+            kCVPixelBufferCGBitmapContextCompatibilityKey: true,
+            kCVPixelBufferIOSurfacePropertiesKey: [:],
+            kCVPixelBufferMetalCompatibilityKey: true
         ]
         let status = CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb)
         guard status == kCVReturnSuccess, let buffer = pb else { return nil }
@@ -679,6 +737,14 @@ public final class HolisticTracker: NSObject, ObservableObject, @unchecked Senda
             let input = try AVCaptureDeviceInput(device: captureDevice)
             if captureSession.canAddInput(input) {
                 captureSession.addInput(input)
+            }
+            // Unlock up to 60 FPS capture when the camera supports it (Apple Silicon Neural Engine handles 60fps concurrently!)
+            let supports60 = captureDevice.activeFormat.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= 59.0 }
+            if supports60 {
+                try captureDevice.lockForConfiguration()
+                captureDevice.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 60)
+                captureDevice.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 30)
+                captureDevice.unlockForConfiguration()
             }
         } catch {
             DispatchQueue.main.async {

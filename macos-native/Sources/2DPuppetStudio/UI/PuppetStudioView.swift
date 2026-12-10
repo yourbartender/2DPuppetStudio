@@ -548,22 +548,17 @@ public struct PuppetStageView: View {
         ikDragHudPos = viewLocation
 
         func solveForearmWristAngle(nx: Double, ny: Double, isLeft: Bool) -> Double {
-            let dist = max(0.05, hypot(nx, ny))
-            let clampedD = min(0.98, dist)
-            let baseAng = atan2(ny, nx)
-            let bend = acos(max(-1.0, min(1.0, clampedD)))
-            let outSign: Double = isLeft ? -1.0 : 1.0
-            let elPlusX = cos(baseAng + bend) * 0.51
-            let elPlusY = sin(baseAng + bend) * 0.51
-            let elMinusX = cos(baseAng - bend) * 0.51
-            let elMinusY = sin(baseAng - bend) * 0.51
-            let midX = nx * 0.5
-            let midY = ny * 0.5
-            let dotPlus = (elPlusX - midX) * (outSign * 0.68) + (elPlusY - midY)
-            let dotMinus = (elMinusX - midX) * (outSign * 0.68) + (elMinusY - midY)
-            let ex = dotPlus >= dotMinus ? elPlusX : elMinusX
-            let ey = dotPlus >= dotMinus ? elPlusY : elMinusY
-            return atan2(ny - ey, nx - ex) + .pi * 0.5
+            let elbow = solveTwoBoneIKElbow(
+                shoulder: .zero,
+                targetWrist: CGPoint(x: nx, y: ny),
+                len1: 0.51,
+                len2: 0.49,
+                isLeftArm: isLeft,
+                poseShoulder: nil,
+                poseElbow: nil,
+                elbowPoleBias: 1.0
+            )
+            return atan2(ny - Double(elbow.y), nx - Double(elbow.x)) + .pi * 0.5
         }
 
         switch kind {
@@ -1541,7 +1536,22 @@ public struct PuppetStageView: View {
                 }
                 .toggleStyle(.button)
                 .controlSize(.mini)
+                .tint(puppet.showFullBodyLegs ? .cyan : .secondary)
                 .fixedSize()
+
+                if puppet.showFullBodyLegs {
+                    Toggle(isOn: $puppet.pinFeetToGround) {
+                        Label("Pin Feet", systemImage: "anchor")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .toggleStyle(.button)
+                    .controlSize(.mini)
+                    .tint(puppet.pinFeetToGround ? .cyan : .secondary)
+                    .fixedSize()
+                    .help("Pin feet to ground for squats, hip sways & jumps (feet lift off automatically when jumping above leg reach)")
+                }
 
                 if allowPartEditing {
                     Toggle(isOn: $puppet.showPinsOnStage) {
@@ -2366,17 +2376,21 @@ public struct PuppetStageView: View {
 
             let pPlus = CGPoint(x: hipStage.x + cos(baseAng + bend) * thighLen, y: hipStage.y + sin(baseAng + bend) * thighLen)
             let pMinus = CGPoint(x: hipStage.x + cos(baseAng - bend) * thighLen, y: hipStage.y + sin(baseAng - bend) * thighLen)
-            let mid = CGPoint(x: (hipStage.x + clampedAnkle.x) * 0.5, y: (hipStage.y + clampedAnkle.y) * 0.5)
-            // Natural outward knee bend away from midline
-            let pole = CGPoint(x: sideSign, y: 0.15)
-            let dotPlus = (pPlus.x - mid.x) * pole.x + (pPlus.y - mid.y) * pole.y
-            let dotMinus = (pMinus.x - mid.x) * pole.x + (pMinus.y - mid.y) * pole.y
-            let chosenKnee = (dotPlus >= dotMinus) ? pPlus : pMinus
+            // Natural outward knee bend away from midline with smooth C1 Hermite transition
+            let chX = pPlus.x - pMinus.x
+            let chY = pPlus.y - pMinus.y
+            let chLen = hypot(chX, chY)
+            let kLen = hypot(CGFloat(1.0), CGFloat(0.15))
+            let s = chLen > 0.0001 ? (chX * (sideSign / kLen) + chY * (0.15 / kLen)) / chLen : 1.0
+            let u = max(0.0, min(1.0, (s + 0.35) / 0.70))
+            let wPlus = u * u * (3.0 - 2.0 * u)
+            let chosenKnee = CGPoint(x: pMinus.x + chX * wPlus, y: pMinus.y + chY * wPlus)
 
             let aDx = clampedAnkle.x - chosenKnee.x
             let aDy = clampedAnkle.y - chosenKnee.y
             let aDist = max(1.0, hypot(aDx, aDy))
-            let exactAnkle = CGPoint(x: chosenKnee.x + (aDx / aDist) * shinLen, y: chosenKnee.y + (aDy / aDist) * shinLen)
+            let clampedShin = min(aDist, shinLen)
+            let exactAnkle = CGPoint(x: chosenKnee.x + (aDx / aDist) * clampedShin, y: chosenKnee.y + (aDy / aDist) * clampedShin)
             return (chosenKnee, exactAnkle)
         }
 
@@ -2497,11 +2511,13 @@ public struct PuppetStageView: View {
         let neutralNeckToAnkle: CGFloat = max(20.0, neutralNeckToHipY + neutralLegDrop)
         let groundAnkleY: CGFloat = size.height * baseCenterY + puppet.stagePuppetOffset.height + liveMoveY + neutralNeckToAnkle
 
+        let resolvedMoveY: CGFloat = puppet.showFullBodyLegs
+            ? max(-size.height * 0.72, min(neutralLegDrop * clampedScale * 0.58, moveY))
+            : moveY
         let resolvedNeckStageY: CGFloat = {
             if puppet.showFullBodyLegs {
                 let standingNeckY = groundAnkleY - neutralNeckToAnkle * clampedScale
-                let crouchDropY = max(0.0, min(neutralLegDrop * clampedScale * 0.44, moveY))
-                return standingNeckY + crouchDropY
+                return standingNeckY + resolvedMoveY
             } else {
                 return size.height * baseCenterY + puppet.stagePuppetOffset.height + liveMoveY + moveY
             }
@@ -2697,15 +2713,25 @@ public struct PuppetStageView: View {
                         return (hx - neckMountUV.x) * torsoW
                     }
                 }()
-                let groundedAnkleStage = CGPoint(
-                    x: baseStageOriginX + torsoChainMove.width + pelvisChainMove.width + moveX * 0.85 + restHipOffsetX + sideSign * thighLen * 0.08,
-                    y: groundAnkleY + torsoChainMove.height + pelvisChainMove.height
-                )
+                let totalHorizMoveX = torsoChainMove.width + pelvisChainMove.width + moveX
+                let maxPlantedStrideX = (thighLen + shinLen) * 0.32
+                let strideU = max(0.0, min(1.0, (abs(totalHorizMoveX) - maxPlantedStrideX * 0.7) / max(1.0, maxPlantedStrideX * 0.8)))
+                let strideFollow = strideU * strideU * (3.0 - 2.0 * strideU)
+                let groundedAnkleStage: CGPoint = puppet.pinFeetToGround
+                    ? CGPoint(
+                        x: baseStageOriginX + totalHorizMoveX * strideFollow + restHipOffsetX + sideSign * thighLen * 0.08,
+                        y: groundAnkleY
+                    )
+                    : CGPoint(
+                        x: baseStageOriginX + totalHorizMoveX + restHipOffsetX + sideSign * thighLen * 0.08,
+                        y: groundAnkleY + torsoChainMove.height + pelvisChainMove.height + resolvedMoveY
+                    )
 
                 // Apply normalized LegPose IK delta relative to grounded ankle
+                let rawTargetAnkleY = groundedAnkleStage.y + CGFloat(side.legPose.ikY) * legSpan
                 let targetAnkle = CGPoint(
                     x: groundedAnkleStage.x + CGFloat(side.legPose.ikX) * legSpan,
-                    y: min(groundedAnkleStage.y + 4.0, groundedAnkleStage.y + CGFloat(side.legPose.ikY) * legSpan)
+                    y: puppet.pinFeetToGround ? min(groundedAnkleStage.y + 4.0, rawTargetAnkleY) : rawTargetAnkleY
                 )
 
                 // Solve 2-Bone Knee Bend IK respecting kneePole
@@ -2723,15 +2749,20 @@ public struct PuppetStageView: View {
                 let bend = CGFloat(acos(Double(cosA)))
                 let pPlus = CGPoint(x: side.hipStage.x + cos(baseAng + bend) * thighLen, y: side.hipStage.y + sin(baseAng + bend) * thighLen)
                 let pMinus = CGPoint(x: side.hipStage.x + cos(baseAng - bend) * thighLen, y: side.hipStage.y + sin(baseAng - bend) * thighLen)
-                let mid = CGPoint(x: (side.hipStage.x + clampedAnkle.x) * 0.5, y: (side.hipStage.y + clampedAnkle.y) * 0.5)
                 let poleSign: CGFloat = side.legPose.kneePole >= 0 ? sideSign : -sideSign
-                let dotPlus = (pPlus.x - mid.x) * poleSign + (pPlus.y - mid.y) * 0.15
-                let dotMinus = (pMinus.x - mid.x) * poleSign + (pMinus.y - mid.y) * 0.15
-                let rawKnee = (dotPlus >= dotMinus) ? pPlus : pMinus
+                let chX = pPlus.x - pMinus.x
+                let chY = pPlus.y - pMinus.y
+                let chLen = hypot(chX, chY)
+                let kLen = hypot(CGFloat(1.0), CGFloat(0.15))
+                let s = chLen > 0.0001 ? (chX * (poleSign / kLen) + chY * (0.15 / kLen)) / chLen : 1.0
+                let u = max(0.0, min(1.0, (s + 0.35) / 0.70))
+                let wPlus = u * u * (3.0 - 2.0 * u)
+                let rawKnee = CGPoint(x: pMinus.x + chX * wPlus, y: pMinus.y + chY * wPlus)
                 let aDx = clampedAnkle.x - rawKnee.x
                 let aDy = clampedAnkle.y - rawKnee.y
                 let aDist = max(1.0, hypot(aDx, aDy))
-                let rawAnkle = CGPoint(x: rawKnee.x + (aDx / aDist) * shinLen, y: rawKnee.y + (aDy / aDist) * shinLen)
+                let clampedShin = min(aDist, shinLen)
+                let rawAnkle = CGPoint(x: rawKnee.x + (aDx / aDist) * clampedShin, y: rawKnee.y + (aDy / aDist) * clampedShin)
 
                 // Additive FK sub-part overrides
                 let thighOv = pose.override(for: side.thighSlot)
@@ -2889,23 +2920,21 @@ public struct PuppetStageView: View {
             if hasForearm {
                 let effUpper = upperArmLen * stretchFactor
                 let effFore = forearmLen * stretchFactor
-                // Use synthetic pole hint if user flipped elbowPole < 0
-                let flippedPolePt: CGPoint? = (side.armPose.elbowPole < 0)
-                    ? CGPoint(x: effShoulder.x - outSign * 60.0, y: effShoulder.y - 60.0)
-                    : nil
                 rawElbow = solveTwoBoneIKElbow(
                     shoulder: effShoulder,
                     targetWrist: desiredWrist,
                     len1: effUpper,
                     len2: effFore,
                     isLeftArm: side.isLeft,
-                    poseShoulder: flippedPolePt != nil ? effShoulder : nil,
-                    poseElbow: flippedPolePt
+                    poseShoulder: nil,
+                    poseElbow: nil,
+                    elbowPoleBias: CGFloat(side.armPose.elbowPole)
                 )
                 let fDx = desiredWrist.x - rawElbow.x
                 let fDy = desiredWrist.y - rawElbow.y
                 let fDist = max(1.0, hypot(fDx, fDy))
-                rawWrist = CGPoint(x: rawElbow.x + (fDx / fDist) * effFore, y: rawElbow.y + (fDy / fDist) * effFore)
+                let clampedFore = min(fDist, effFore)
+                rawWrist = CGPoint(x: rawElbow.x + (fDx / fDist) * clampedFore, y: rawElbow.y + (fDy / fDist) * clampedFore)
             } else {
                 let effOneLen = onePieceLen * stretchFactor
                 let clampedLen = max(onePieceLen * 0.78, min(effOneLen, distFromShoulder))
@@ -3192,13 +3221,13 @@ public struct PuppetStageView: View {
         let neutralNeckToAnkle: CGFloat = max(20.0, neutralNeckToHipY + neutralLegDrop)
         let groundAnkleY: CGFloat = size.height * baseCenterY + puppet.stagePuppetOffset.height + liveMoveY + neutralNeckToAnkle
 
+        let resolvedMoveY: CGFloat = puppet.showFullBodyLegs
+            ? max(-size.height * 0.72, min(neutralLegDrop * clampedScale * 0.58, moveY))
+            : moveY
         let resolvedNeckStageY: CGFloat = {
             if puppet.showFullBodyLegs {
                 let standingNeckY = groundAnkleY - neutralNeckToAnkle * clampedScale
-                // Clamp upward head motion (moveY < 0) to 0 so lifting head never floats the puppet off the floor;
-                // downward motion (moveY > 0) crouches hips down and bends knees via 2-bone IK!
-                let crouchDropY = max(0.0, min(neutralLegDrop * clampedScale * 0.44, moveY))
-                return standingNeckY + crouchDropY
+                return standingNeckY + resolvedMoveY
             } else {
                 return size.height * baseCenterY + puppet.stagePuppetOffset.height + liveMoveY + moveY
             }
@@ -3384,10 +3413,19 @@ public struct PuppetStageView: View {
                         return (hx - neckMountUV.x) * torsoW
                     }
                 }()
-                let groundedAnkleStage = CGPoint(
-                    x: baseStageOriginX + torsoChainMove.width + pelvisChainMove.width + moveX * 0.85 + restHipOffsetX + sideSign * thighLen * 0.08,
-                    y: groundAnkleY + torsoChainMove.height + pelvisChainMove.height
-                )
+                let totalHorizMoveX = torsoChainMove.width + pelvisChainMove.width + moveX
+                let maxPlantedStrideX = (thighLen + shinLen) * 0.32
+                let strideU = max(0.0, min(1.0, (abs(totalHorizMoveX) - maxPlantedStrideX * 0.7) / max(1.0, maxPlantedStrideX * 0.8)))
+                let strideFollow = strideU * strideU * (3.0 - 2.0 * strideU)
+                let groundedAnkleStage: CGPoint = puppet.pinFeetToGround
+                    ? CGPoint(
+                        x: baseStageOriginX + totalHorizMoveX * strideFollow + restHipOffsetX + sideSign * thighLen * 0.08,
+                        y: groundAnkleY
+                    )
+                    : CGPoint(
+                        x: baseStageOriginX + totalHorizMoveX + restHipOffsetX + sideSign * thighLen * 0.08,
+                        y: groundAnkleY + torsoChainMove.height + pelvisChainMove.height + resolvedMoveY
+                    )
 
                 let legTarget = buildLegJointTarget(
                     hipStage: side.hipStage,
@@ -3663,9 +3701,10 @@ public struct PuppetStageView: View {
                         let fDx: CGFloat = desiredWrist.x - elbow.x
                         let fDy: CGFloat = desiredWrist.y - elbow.y
                         let fDist: CGFloat = max(1.0, hypot(fDx, fDy))
+                        let clampedFore: CGFloat = min(fDist, effFore)
                         let wrist = CGPoint(
-                            x: elbow.x + (fDx / fDist) * effFore,
-                            y: elbow.y + (fDy / fDist) * effFore
+                            x: elbow.x + (fDx / fDist) * clampedFore,
+                            y: elbow.y + (fDy / fDist) * clampedFore
                         )
                         return (activeShoulder, elbow, wrist, blendedWristAngle, depthScale, blendedPalmSign)
                     } else {
@@ -3960,20 +3999,21 @@ public struct PuppetStageView: View {
         len2: CGFloat,
         isLeftArm: Bool,
         poseShoulder: CGPoint? = nil,
-        poseElbow: CGPoint? = nil
+        poseElbow: CGPoint? = nil,
+        elbowPoleBias: CGFloat = 1.0
     ) -> CGPoint {
         let dx = targetWrist.x - shoulder.x
         let dy = targetWrist.y - shoulder.y
-        let rawDist = max(1.0, hypot(dx, dy))
+        let rawDist = max(0.0001, hypot(dx, dy))
         // Human Anatomy Constraints limit maximum arm extension so elbows retain natural bend without dog-legging
         let constraintLimit = 0.99 - CGFloat(puppet.humanAnatomyConstraints) * 0.04
         let maxReach = (len1 + len2) * constraintLimit
-        let minReach = abs(len1 - len2) + 4.0
+        let minReach = abs(len1 - len2) + min(4.0, (len1 + len2) * 0.04)
         let d = max(minReach, min(maxReach, rawDist))
 
         let baseAngle: CGFloat = atan2(dy, dx)
         let num: CGFloat = len1 * len1 + d * d - len2 * len2
-        let den: CGFloat = max(0.0001, 2.0 * len1 * d)
+        let den: CGFloat = max(0.000001, 2.0 * len1 * d)
         let cosA: CGFloat = num / den
         let clampedCos: CGFloat = max(-1.0, min(1.0, cosA))
         let bendAngle: CGFloat = CGFloat(acos(Double(clampedCos)))
@@ -3984,31 +4024,49 @@ public struct PuppetStageView: View {
         let ptPlus = CGPoint(x: shoulder.x + cos(anglePlus) * len1, y: shoulder.y + sin(anglePlus) * len1)
         let ptMinus = CGPoint(x: shoulder.x + cos(angleMinus) * len1, y: shoulder.y + sin(angleMinus) * len1)
 
-        // Continuous Anatomical Human Elbow Pole Vector:
-        // Gravity (+Y down) + Outward lateral away from ribs/head prevents inverted upward chicken-wing twists!
+        // Human-physics outward-biased elbow pole: (outSign * 1.0, +0.42).
+        // Keeps the resting/hip/chest zone (0°..135°) deep inside one continuous outward bend and
+        // smoothly transitions across the chord via 3D humeral-roll foreshortening near ~157°.
         let outSign: CGFloat = isLeftArm ? -1.0 : 1.0
-        let clampedWrist = CGPoint(x: shoulder.x + cos(baseAngle) * d, y: shoulder.y + sin(baseAngle) * d)
-        let midPt = CGPoint(x: (shoulder.x + clampedWrist.x) * 0.5, y: (shoulder.y + clampedWrist.y) * 0.5)
-        let poleDir = CGPoint(x: outSign * 0.68, y: 1.0)
-        let poleDotPlus = (ptPlus.x - midPt.x) * poleDir.x + (ptPlus.y - midPt.y) * poleDir.y
-        let poleDotMinus = (ptMinus.x - midPt.x) * poleDir.x + (ptMinus.y - midPt.y) * poleDir.y
-        let anatomicalChoice = (poleDotPlus >= poleDotMinus) ? ptPlus : ptMinus
+        let pLen = hypot(CGFloat(1.0), CGFloat(0.42))
+        let clampedBias = max(-1.0, min(1.0, elbowPoleBias.isFinite ? elbowPoleBias : 1.0))
+        let effectiveBias: CGFloat = abs(clampedBias) < 0.05 ? 1.0 : clampedBias
+        var poleX: CGFloat = ((outSign * 1.0) / pLen) * effectiveBias
+        var poleY: CGFloat = (0.42 / pLen) * effectiveBias
 
-        // If Apple Vision body pose tracks the user's real shoulder and elbow, match it unless it's a noisy chicken-wing flip
+        // If Apple Vision body pose tracks the user's real shoulder and elbow, blend smoothly toward it
         if let pS = poseShoulder, let pE = poseElbow, hypot(pE.x - pS.x, pE.y - pS.y) > 14.0 {
             let trackDirX = pE.x - pS.x
             let trackDirY = pE.y - pS.y
             let anatomyWeight = CGFloat(puppet.humanAnatomyConstraints)
             let isImpossibleChickenWing = (trackDirY < -abs(trackDirX) * 0.35) || (outSign * trackDirX < -24.0 && trackDirY < 0)
-            if isImpossibleChickenWing && anatomyWeight > 0.35 {
-                return anatomicalChoice
+            if !(isImpossibleChickenWing && anatomyWeight > 0.35) {
+                let tLen = max(0.0001, hypot(trackDirX, trackDirY))
+                let tx = trackDirX / tLen
+                let ty = trackDirY / tLen
+                let anatW = max(0.0, min(0.35, anatomyWeight * 0.35))
+                let bx = tx * (1.0 - anatW) + poleX * anatW
+                let by = ty * (1.0 - anatW) + poleY * anatW
+                let bLen = hypot(bx, by)
+                if bLen > 0.0001 {
+                    poleX = bx / bLen
+                    poleY = by / bLen
+                }
             }
-            let dotPlus = (ptPlus.x - shoulder.x) * trackDirX + (ptPlus.y - shoulder.y) * trackDirY
-            let dotMinus = (ptMinus.x - shoulder.x) * trackDirX + (ptMinus.y - shoulder.y) * trackDirY
-            return (dotPlus >= dotMinus) ? ptPlus : ptMinus
         }
 
-        return anatomicalChoice
+        // Smooth C1 Hermite transition across the pole chord so the elbow NEVER snaps
+        let chX = ptPlus.x - ptMinus.x
+        let chY = ptPlus.y - ptMinus.y
+        let chLen = hypot(chX, chY)
+        if chLen < 0.00001 {
+            return ptPlus
+        }
+        let s = (chX * poleX + chY * poleY) / chLen
+        let transitionBand: CGFloat = 0.45
+        let u = max(0.0, min(1.0, (s + transitionBand) / (2.0 * transitionBand)))
+        let wPlus = u * u * (3.0 - 2.0 * u)
+        return CGPoint(x: ptMinus.x + chX * wPlus, y: ptMinus.y + chY * wPlus)
     }
 
     private func drawStagePin(context: inout GraphicsContext, at pt: CGPoint, color: Color) {

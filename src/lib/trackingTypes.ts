@@ -35,6 +35,8 @@ export interface TrackedHand {
   isGhost: boolean;
   /** 0 = freshly tracked, 0..1 = smoothly returning toward resting A-pose */
   returnToRestBlend: number;
+  /** Optional explicit IK elbow pole bias (+1 natural outward/down, -1 inverted) from timeline playback */
+  elbowPoleBias?: number;
 }
 
 export interface TrackedFaceMetrics {

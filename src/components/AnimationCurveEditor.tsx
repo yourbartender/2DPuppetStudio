@@ -1,11 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ANIMATION_SUBTRACKS,
+  CH,
   CHANNEL_BY_ID,
   cloneClip,
   defaultHandlesForEasing,
   evaluateScalarTrack,
+  parseVisemeString,
   quantizeTime,
+  setDiscreteKeyframe,
   type AnimationClip,
   type AnimationController,
   type CubicBezierHandles,
@@ -54,6 +57,28 @@ export function AnimationCurveEditor({
     () => subTrack.channelIDs.filter((id) => CHANNEL_BY_ID[id] && !CHANNEL_BY_ID[id].isDiscrete),
     [subTrack],
   );
+
+  const discreteChannelIDs = useMemo(
+    () => subTrack.channelIDs.filter((id) => CHANNEL_BY_ID[id]?.isDiscrete),
+    [subTrack],
+  );
+
+  const insertDiscreteAtPlayhead = (chID: string, value: string) => {
+    const t = anim.playheadTimeRef.current;
+    if (anim.sourceMode === "live") anim.setSourceMode("timeline");
+    anim.mutateActiveClip((clip) => {
+      setDiscreteKeyframe(clip, chID, t, value, true);
+    }, true);
+  };
+
+  const discreteDragRef = useRef<{
+    chID: string;
+    keyID: string;
+    baseClip: AnimationClip;
+    startX: number;
+    origTime: number;
+    didMove: boolean;
+  } | null>(null);
 
   useEffect(() => {
     setActiveChannelFilter("all");
@@ -494,6 +519,146 @@ export function AnimationCurveEditor({
           className="h-full w-full cursor-crosshair select-none touch-none"
         />
       </div>
+
+      {/* Interactive Discrete Event Lanes (Mouth Visemes, Palm Flip, Hand Gestures!) */}
+      {discreteChannelIDs.length > 0 && (
+        <div className="shrink-0 space-y-1 border-t border-white/10 bg-[#121520] px-2.5 py-1.5 text-[10px]">
+          {discreteChannelIDs.map((chID) => {
+            const spec = CHANNEL_BY_ID[chID];
+            const keys = anim.activeClip.discreteTracks[chID] ?? [];
+            const isViseme = chID === CH.viseme;
+            const isPalm = chID === CH.armLPalmFlip || chID === CH.armRPalmFlip;
+            const isGesture = chID === CH.armLGesture || chID === CH.armRGesture;
+            const quickOptions: { value: string; label: string }[] = isViseme
+              ? [
+                  { value: "neutral", label: "M" },
+                  { value: "ah", label: "Ah" },
+                  { value: "oh", label: "Oh" },
+                  { value: "smile", label: "Ee" },
+                  { value: "wide", label: "Wide" },
+                ]
+              : isPalm
+                ? [
+                    { value: "palm", label: "Palm" },
+                    { value: "back", label: "Back" },
+                  ]
+                : [
+                    { value: "", label: "None" },
+                    { value: "open", label: "Open" },
+                    { value: "point", label: "Point" },
+                    { value: "fist", label: "Fist" },
+                    { value: "peace", label: "Peace" },
+                  ];
+
+            const cycleValue = (cur: string) => {
+              const idx = quickOptions.findIndex((o) => o.value === cur);
+              return quickOptions[(idx + 1) % quickOptions.length].value;
+            };
+
+            const badgeFor = (val: string) => {
+              if (isViseme) {
+                const v = parseVisemeString(val);
+                return v === "neutral" ? "M" : v === "ah" ? "Ah" : v === "oh" ? "Oh" : v === "smile" ? "Ee" : "Wide";
+              }
+              if (isPalm) return val === "back" ? "Back" : "Palm";
+              if (isGesture) return val || "None";
+              return val;
+            };
+
+            return (
+              <div key={chID} className="space-y-1">
+                <div className="flex flex-wrap items-center gap-1">
+                  <span className="font-semibold text-violet-200">{spec.label}:</span>
+                  <span className="text-[9.5px] text-slate-400">Insert @ playhead:</span>
+                  {quickOptions.map((opt) => (
+                    <button
+                      key={opt.value || "__none"}
+                      type="button"
+                      onClick={() => insertDiscreteAtPlayhead(chID, opt.value)}
+                      className="rounded border border-violet-400/35 bg-violet-500/20 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-violet-100 hover:bg-violet-500/35"
+                    >
+                      +{opt.label}
+                    </button>
+                  ))}
+                  <span className="ml-auto text-[9px] text-slate-400">
+                    Drag pill to move · Double-click to cycle · ⌫ delete
+                  </span>
+                </div>
+
+                {/* Time-aligned stepped discrete strip */}
+                <div className="relative h-6 overflow-hidden rounded border border-white/10 bg-black/40">
+                  {keys.map((k) => {
+                    const x = timeToX(k.time);
+                    if (x < -40 || x > size.w + 40) return null;
+                    const isSel = anim.selectedKeyframeIDs.has(k.id);
+                    return (
+                      <div
+                        key={k.id}
+                        style={{ left: x }}
+                        onPointerDown={(e) => {
+                          e.stopPropagation();
+                          e.currentTarget.setPointerCapture(e.pointerId);
+                          anim.setSelectedKeyframeIDs(new Set([k.id]));
+                          discreteDragRef.current = {
+                            chID,
+                            keyID: k.id,
+                            baseClip: cloneClip(anim.activeClip),
+                            startX: e.clientX,
+                            origTime: k.time,
+                            didMove: false,
+                          };
+                        }}
+                        onPointerMove={(e) => {
+                          const d = discreteDragRef.current;
+                          if (!d || d.keyID !== k.id) return;
+                          const dx = e.clientX - d.startX;
+                          if (!d.didMove && Math.abs(dx) < 3) return;
+                          if (!d.didMove) {
+                            anim.pushUndoSnapshot(d.baseClip);
+                            d.didMove = true;
+                          }
+                          const dt = dx / Math.max(10, pixelsPerSecond);
+                          const nt = quantizeTime(d.baseClip, Math.max(0, d.origTime + dt), true);
+                          const next = cloneClip(d.baseClip);
+                          next.discreteTracks[d.chID] = (next.discreteTracks[d.chID] ?? [])
+                            .map((item) => (item.id === d.keyID ? { ...item, time: nt } : item))
+                            .sort((a, b) => a.time - b.time);
+                          anim.replaceActiveClipLive(next);
+                          setDragHud(`${badgeFor(k.value)} @ ${nt.toFixed(2)}s`);
+                        }}
+                        onPointerUp={(e) => {
+                          if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                            e.currentTarget.releasePointerCapture(e.pointerId);
+                          }
+                          discreteDragRef.current = null;
+                          setDragHud("");
+                        }}
+                        onDoubleClick={(e) => {
+                          e.stopPropagation();
+                          const nextVal = cycleValue(k.value);
+                          anim.mutateActiveClip((clip) => {
+                            clip.discreteTracks[chID] = (clip.discreteTracks[chID] ?? []).map(
+                              (item) => (item.id === k.id ? { ...item, value: nextVal } : item),
+                            );
+                          }, true);
+                        }}
+                        title={`${spec.label}: ${badgeFor(k.value)} @ ${k.time.toFixed(2)}s (Drag to move, double-click to cycle)`}
+                        className={`absolute top-1/2 -translate-x-1/2 -translate-y-1/2 cursor-ew-resize select-none rounded px-1.5 py-0.5 font-mono text-[9.5px] font-bold shadow ${
+                          isSel
+                            ? "z-20 bg-yellow-400 text-black ring-1 ring-white"
+                            : "z-10 border border-violet-400/50 bg-violet-600/80 text-white hover:bg-violet-500"
+                        }`}
+                      >
+                        {badgeFor(k.value)}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }

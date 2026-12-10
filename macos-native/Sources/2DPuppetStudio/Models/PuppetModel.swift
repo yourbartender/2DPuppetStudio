@@ -785,7 +785,7 @@ public final class PuppetController: ObservableObject {
             let work = DispatchWorkItem { [weak self] in
                 guard let self, !self.isRestoringState else { return }
                 let state = self.buildPersistedState(includeImages: true)
-                DispatchQueue.global(qos: .utility).async {
+                DispatchQueue.global(qos: .utility).async { [weak self] in
                     let encoder = JSONEncoder()
                     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
                     if let data = try? encoder.encode(state) {

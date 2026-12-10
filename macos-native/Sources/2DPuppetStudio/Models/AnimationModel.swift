@@ -2005,10 +2005,12 @@ public final class PuppetAnimationController: ObservableObject {
     private var playbackTimer: Timer? = nil
     private var lastPlaybackTickMediaTime: Double = 0.0
 
-    // In-memory raw recording buffer for live re-simplification right after a take
+    // In-memory raw recording buffer for live re-simplification right after a take (cleared on ANY manual edit!)
     private var lastRawTakeSamples: [RecordedPoseSample] = []
     private var lastRawTakeArmedGroups: Set<AnimationGroupID> = Set(AnimationGroupID.allCases)
     private var lastRawTakeBaseClip: AnimationClip? = nil
+    private var simplifySessionBaseClip: AnimationClip? = nil
+    private var simplifySessionPushedUndo: Bool = false
     private var recordingStartMediaTime: Double = 0.0
     private var lastCapturedSampleTime: Double = -1.0
     private var activeRecordingBuffer: [RecordedPoseSample] = []
@@ -2128,9 +2130,27 @@ public final class PuppetAnimationController: ObservableObject {
 
     public var hasLastRawTake: Bool { !lastRawTakeSamples.isEmpty }
 
+    public func invalidateRawTakeCache() {
+        lastRawTakeSamples.removeAll()
+        lastRawTakeBaseClip = nil
+        simplifySessionBaseClip = nil
+        simplifySessionPushedUndo = false
+    }
+
+    public func beginSimplifySession() {
+        simplifySessionBaseClip = activeClip
+        simplifySessionPushedUndo = false
+    }
+
+    public func endSimplifySession() {
+        simplifySessionBaseClip = nil
+        simplifySessionPushedUndo = false
+    }
+
     public func mutateActiveClip(recordUndo: Bool = true, _ mutate: (inout AnimationClip) -> Void) {
         if recordUndo {
             pushUndoSnapshot(activeClip)
+            invalidateRawTakeCache()
         }
         var copy = activeClip
         mutate(&copy)
@@ -2147,6 +2167,7 @@ public final class PuppetAnimationController: ObservableObject {
 
     public func undoTimeline() {
         guard let prev = undoStack.popLast() else { return }
+        invalidateRawTakeCache()
         redoStack.append(activeClip)
         activeClip = prev
         canUndoTimeline = !undoStack.isEmpty
@@ -2155,6 +2176,7 @@ public final class PuppetAnimationController: ObservableObject {
 
     public func redoTimeline() {
         guard let next = redoStack.popLast() else { return }
+        invalidateRawTakeCache()
         undoStack.append(activeClip)
         activeClip = next
         canUndoTimeline = !undoStack.isEmpty
@@ -2230,10 +2252,16 @@ public final class PuppetAnimationController: ObservableObject {
         recordingBaseClip = clip
         recordingArmedGroups = clip.armedGroupSet
         activeRecordingBuffer.removeAll(keepingCapacity: true)
-        recordingStartMediaTime = now - (overdub ? playheadTime : 0.0)
-        if !overdub {
-            playheadTime = 0.0
+        let clipEnd = clip.loopOut ?? clip.duration
+        let clipStart = clip.loopIn ?? 0.0
+        let startT: Double
+        if overdub {
+            startT = (playheadTime >= clipEnd - 0.08) ? clipStart : playheadTime
+        } else {
+            startT = 0.0
         }
+        recordingStartMediaTime = now - startT
+        playheadTime = startT
         lastCapturedSampleTime = -1.0
         sourceMode = overdub ? .overdub : .live
         isRecording = true
@@ -2305,16 +2333,40 @@ public final class PuppetAnimationController: ObservableObject {
         return res.stats
     }
 
-    /// Non-destructively re-runs simplification on the most recently recorded take using updated slider/preset options.
+    /// Safely simplifies keyframes using updated slider/preset options:
+    /// - If literally zero manual edits have happened since Stop Recording, re-simplifies the fresh take.
+    /// - After ANY manual edit (or on loaded/hand-keyed clips), simplifies strictly the CURRENT timeline clip
+    ///   in place — never resurrecting deleted keyframes or wiping manual edits!
     @discardableResult
-    public func reapplySimplificationToLastTake(options: SimplificationOptions) -> SimplificationStats? {
+    public func reapplySimplificationToLastTake(
+        options: SimplificationOptions,
+        onlySelected: Bool = false
+    ) -> SimplificationStats? {
         simplificationOptions = options
-        guard !lastRawTakeSamples.isEmpty, let base = lastRawTakeBaseClip else { return nil }
-        let res = KeyframeSimplifier.simplifyTake(
-            samples: lastRawTakeSamples,
-            into: base,
-            armedGroups: lastRawTakeArmedGroups,
-            options: options
+        if simplifySessionBaseClip == nil {
+            simplifySessionBaseClip = activeClip
+        }
+        if !simplifySessionPushedUndo, let snap = simplifySessionBaseClip {
+            pushUndoSnapshot(snap)
+            simplifySessionPushedUndo = true
+        }
+        if !onlySelected, !lastRawTakeSamples.isEmpty, let base = lastRawTakeBaseClip {
+            let res = KeyframeSimplifier.simplifyTake(
+                samples: lastRawTakeSamples,
+                into: base,
+                armedGroups: lastRawTakeArmedGroups,
+                options: options
+            )
+            activeClip = res.clip
+            lastSimplificationStats = res.stats
+            return res.stats
+        }
+        let sessionBase = simplifySessionBaseClip ?? activeClip
+        let keyFilter = (onlySelected && !selectedKeyframeIDs.isEmpty) ? selectedKeyframeIDs : nil
+        let res = KeyframeSimplifier.simplifyExistingClip(
+            sessionBase,
+            options: options,
+            onlyKeyIDs: keyFilter
         )
         activeClip = res.clip
         lastSimplificationStats = res.stats
