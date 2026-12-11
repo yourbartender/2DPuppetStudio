@@ -63,6 +63,7 @@ export function PSDImporterModal({
       setCachedPSD(parsed);
       setCachedSlots(initSlots);
       setCachedEnabled(initEnabled);
+      setClearUnmapped(true);
     } catch (err) {
       setError((err as Error).message || "Failed to parse PSD file.");
     } finally {

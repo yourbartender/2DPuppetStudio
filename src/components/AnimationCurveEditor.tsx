@@ -21,16 +21,23 @@ interface AnimationCurveEditorProps {
   scrollOffsetX: number;
 }
 
-type CurveDragKind = "key" | "outHandle" | "inHandle" | "scrub";
+type CurveDragKind = "key" | "outHandle" | "inHandle" | "marquee";
 
 interface CurveDragSession {
   kind: CurveDragKind;
   channelID: string;
   keyIndex: number;
   keyID: string;
+  originTime: number;
+  originVal: number;
+  selectedKeyIDs: Set<string>;
+  baseSelection: Set<string>;
+  additive: boolean;
   baseClip: AnimationClip;
   startX: number;
   startY: number;
+  curX: number;
+  curY: number;
   didMove: boolean;
 }
 
@@ -209,14 +216,15 @@ export function AnimationCurveEditor({
       }
       ctx.stroke();
 
-      // Bezier tangent handles for selected keyframes
+      // Bezier tangent handles for selected keyframes (keep uncluttered when > 3 keys selected)
+      const showHandles = anim.selectedKeyframeIDs.size <= 3;
       for (let i = 0; i < keys.length; i++) {
         const k = keys[i];
         const isSel = anim.selectedKeyframeIDs.has(k.id);
         const kx = timeToX(k.time);
         const ky = valToY(k.value);
 
-        if (isSel && i < keys.length - 1 && k.easing !== "hold") {
+        if (showHandles && isSel && i < keys.length - 1 && k.easing !== "hold") {
           const kNext = keys[i + 1];
           const dt = kNext.time - k.time;
           const dv = kNext.value - k.value;
@@ -272,6 +280,22 @@ export function AnimationCurveEditor({
       ctx.stroke();
     }
 
+    // Marquee multi-select rectangle
+    const activeDrag = dragRef.current;
+    if (activeDrag && activeDrag.kind === "marquee" && activeDrag.didMove) {
+      const rx = Math.min(activeDrag.startX, activeDrag.curX);
+      const ry = Math.min(activeDrag.startY, activeDrag.curY);
+      const rw = Math.abs(activeDrag.curX - activeDrag.startX);
+      const rh = Math.abs(activeDrag.curY - activeDrag.startY);
+      ctx.fillStyle = "rgba(139, 92, 246, 0.18)";
+      ctx.strokeStyle = "rgba(167, 139, 250, 0.9)";
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([4, 3]);
+      ctx.fillRect(rx, ry, rw, rh);
+      ctx.strokeRect(rx, ry, rw, rh);
+      ctx.setLineDash([]);
+    }
+
     ctx.restore();
   };
 
@@ -291,49 +315,65 @@ export function AnimationCurveEditor({
     const y = e.clientY - rect.top;
     const clip = anim.activeClip;
 
-    // 1. Check tangent handles of selected keyframes first
-    for (const ch of visibleChannelIDs) {
-      const keys = clip.scalarTracks[ch];
-      if (!keys) continue;
-      for (let i = 0; i < keys.length - 1; i++) {
-        const k = keys[i];
-        if (!anim.selectedKeyframeIDs.has(k.id) || k.easing === "hold") continue;
-        const kNext = keys[i + 1];
-        const dt = kNext.time - k.time;
-        const dv = kNext.value - k.value;
-        const h = k.handles ?? defaultHandlesForEasing(k.easing);
-        const absMode = Boolean(h.absoluteValueTangents);
-        const hx1 = timeToX(k.time + dt * h.x1);
-        const hy1 = valToY(absMode ? k.value + h.y1 : k.value + dv * h.y1);
-        if (Math.hypot(x - hx1, y - hy1) <= 9) {
-          e.currentTarget.setPointerCapture(e.pointerId);
-          dragRef.current = {
-            kind: "outHandle",
-            channelID: ch,
-            keyIndex: i,
-            keyID: k.id,
-            baseClip: cloneClip(clip),
-            startX: x,
-            startY: y,
-            didMove: false,
-          };
-          return;
-        }
-        const hx2 = timeToX(k.time + dt * h.x2);
-        const hy2 = valToY(absMode ? kNext.value + h.y2 : k.value + dv * h.y2);
-        if (Math.hypot(x - hx2, y - hy2) <= 9) {
-          e.currentTarget.setPointerCapture(e.pointerId);
-          dragRef.current = {
-            kind: "inHandle",
-            channelID: ch,
-            keyIndex: i,
-            keyID: k.id,
-            baseClip: cloneClip(clip),
-            startX: x,
-            startY: y,
-            didMove: false,
-          };
-          return;
+    // 1. Check tangent handles of selected keyframes first (when <= 3 keys selected)
+    if (anim.selectedKeyframeIDs.size <= 3) {
+      for (const ch of visibleChannelIDs) {
+        const keys = clip.scalarTracks[ch];
+        if (!keys) continue;
+        for (let i = 0; i < keys.length - 1; i++) {
+          const k = keys[i];
+          if (!anim.selectedKeyframeIDs.has(k.id) || k.easing === "hold") continue;
+          const kNext = keys[i + 1];
+          const dt = kNext.time - k.time;
+          const dv = kNext.value - k.value;
+          const h = k.handles ?? defaultHandlesForEasing(k.easing);
+          const absMode = Boolean(h.absoluteValueTangents);
+          const hx1 = timeToX(k.time + dt * h.x1);
+          const hy1 = valToY(absMode ? k.value + h.y1 : k.value + dv * h.y1);
+          if (Math.hypot(x - hx1, y - hy1) <= 9) {
+            e.currentTarget.setPointerCapture(e.pointerId);
+            dragRef.current = {
+              kind: "outHandle",
+              channelID: ch,
+              keyIndex: i,
+              keyID: k.id,
+              originTime: k.time,
+              originVal: k.value,
+              selectedKeyIDs: new Set(anim.selectedKeyframeIDs),
+              baseSelection: new Set(anim.selectedKeyframeIDs),
+              additive: false,
+              baseClip: cloneClip(clip),
+              startX: x,
+              startY: y,
+              curX: x,
+              curY: y,
+              didMove: false,
+            };
+            return;
+          }
+          const hx2 = timeToX(k.time + dt * h.x2);
+          const hy2 = valToY(absMode ? kNext.value + h.y2 : k.value + dv * h.y2);
+          if (Math.hypot(x - hx2, y - hy2) <= 9) {
+            e.currentTarget.setPointerCapture(e.pointerId);
+            dragRef.current = {
+              kind: "inHandle",
+              channelID: ch,
+              keyIndex: i,
+              keyID: k.id,
+              originTime: k.time,
+              originVal: k.value,
+              selectedKeyIDs: new Set(anim.selectedKeyframeIDs),
+              baseSelection: new Set(anim.selectedKeyframeIDs),
+              additive: false,
+              baseClip: cloneClip(clip),
+              startX: x,
+              startY: y,
+              curX: x,
+              curY: y,
+              didMove: false,
+            };
+            return;
+          }
         }
       }
     }
@@ -352,16 +392,23 @@ export function AnimationCurveEditor({
       }
     }
 
+    const isToggleMod = e.shiftKey || e.metaKey || e.ctrlKey;
     if (bestHit) {
-      if (e.shiftKey) {
-        anim.setSelectedKeyframeIDs((prev) => {
-          const next = new Set(prev);
-          if (next.has(bestHit!.key.id)) next.delete(bestHit!.key.id);
-          else next.add(bestHit!.key.id);
-          return next;
-        });
+      let nextSel: Set<string>;
+      if (isToggleMod) {
+        nextSel = new Set(anim.selectedKeyframeIDs);
+        if (nextSel.has(bestHit.key.id)) {
+          nextSel.delete(bestHit.key.id);
+        } else {
+          nextSel.add(bestHit.key.id);
+        }
+        anim.setSelectedKeyframeIDs(nextSel);
+      } else if (anim.selectedKeyframeIDs.has(bestHit.key.id)) {
+        // Keep full multi-selection when grabbing an already-selected keyframe!
+        nextSel = new Set(anim.selectedKeyframeIDs);
       } else {
-        anim.setSelectedKeyframeIDs(new Set([bestHit.key.id]));
+        nextSel = new Set([bestHit.key.id]);
+        anim.setSelectedKeyframeIDs(nextSel);
       }
       e.currentTarget.setPointerCapture(e.pointerId);
       dragRef.current = {
@@ -369,27 +416,38 @@ export function AnimationCurveEditor({
         channelID: bestHit.ch,
         keyIndex: bestHit.idx,
         keyID: bestHit.key.id,
+        originTime: bestHit.key.time,
+        originVal: bestHit.key.value,
+        selectedKeyIDs: nextSel.has(bestHit.key.id) ? nextSel : new Set([bestHit.key.id]),
+        baseSelection: new Set(anim.selectedKeyframeIDs),
+        additive: isToggleMod,
         baseClip: cloneClip(clip),
         startX: x,
         startY: y,
+        curX: x,
+        curY: y,
         didMove: false,
       };
       return;
     }
 
-    // 3. Otherwise scrub playhead
+    // 3. Empty space: drag = Marquee box-select keyframes, click (no drag) = scrub playhead!
     e.currentTarget.setPointerCapture(e.pointerId);
-    anim.setIsPlaying(false);
-    anim.setSourceMode("timeline");
-    anim.setPlayheadTime(Math.min(clip.duration, xToTime(x)));
     dragRef.current = {
-      kind: "scrub",
+      kind: "marquee",
       channelID: "",
       keyIndex: -1,
       keyID: "",
+      originTime: 0,
+      originVal: 0,
+      selectedKeyIDs: new Set(anim.selectedKeyframeIDs),
+      baseSelection: new Set(anim.selectedKeyframeIDs),
+      additive: isToggleMod,
       baseClip: clip,
       startX: x,
       startY: y,
+      curX: x,
+      curY: y,
       didMove: false,
     };
   };
@@ -400,9 +458,32 @@ export function AnimationCurveEditor({
     const rect = e.currentTarget.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
+    drag.curX = x;
+    drag.curY = y;
 
-    if (drag.kind === "scrub") {
-      anim.setPlayheadTime(Math.min(anim.activeClip.duration, xToTime(x)));
+    if (drag.kind === "marquee") {
+      if (!drag.didMove && Math.hypot(x - drag.startX, y - drag.startY) < 4) return;
+      drag.didMove = true;
+      const minX = Math.min(drag.startX, x);
+      const maxX = Math.max(drag.startX, x);
+      const minY = Math.min(drag.startY, y);
+      const maxY = Math.max(drag.startY, y);
+      const hitSet = new Set<string>(drag.additive ? drag.baseSelection : []);
+      const clip = anim.activeClip;
+      for (const ch of visibleChannelIDs) {
+        const keys = clip.scalarTracks[ch];
+        if (!keys) continue;
+        for (const k of keys) {
+          const kx = timeToX(k.time);
+          const ky = valToY(k.value);
+          if (kx >= minX && kx <= maxX && ky >= minY && ky <= maxY) {
+            hitSet.add(k.id);
+          }
+        }
+      }
+      anim.setSelectedKeyframeIDs(hitSet);
+      setDragHud(hitSet.size > 0 ? `Selected ${hitSet.size} key${hitSet.size === 1 ? "" : "s"}` : "");
+      drawCanvas.current();
       return;
     }
 
@@ -413,20 +494,55 @@ export function AnimationCurveEditor({
     }
 
     const next = cloneClip(drag.baseClip);
+
+    if (drag.kind === "key") {
+      let dt = quantizeTime(next, xToTime(x), !e.altKey) - drag.originTime;
+      let dv = yToVal(y) - drag.originVal;
+      // Hold Shift while dragging to constrain purely to Time (horizontal) or Value (vertical)
+      if (e.shiftKey) {
+        if (Math.abs(x - drag.startX) >= Math.abs(y - drag.startY)) {
+          dv = 0;
+        } else {
+          dt = 0;
+        }
+      }
+      const selIDs = drag.selectedKeyIDs;
+      let movedCount = 0;
+      for (const ch of Object.keys(next.scalarTracks)) {
+        const chKeys = next.scalarTracks[ch];
+        if (!chKeys || chKeys.length === 0) continue;
+        let touched = false;
+        const updated = chKeys.map((k) => {
+          if (!selIDs.has(k.id)) return k;
+          touched = true;
+          movedCount++;
+          const nt = quantizeTime(next, Math.max(0, k.time + dt), !e.altKey);
+          return { ...k, time: nt, value: k.value + dv };
+        });
+        if (touched) {
+          updated.sort((a, b) => a.time - b.time);
+          next.scalarTracks[ch] = updated;
+        }
+      }
+      anim.replaceActiveClipLive(next);
+      if (movedCount > 1) {
+        setDragHud(
+          `${movedCount} keys  Δt=${dt >= 0 ? "+" : ""}${dt.toFixed(2)}s  Δv=${dv >= 0 ? "+" : ""}${dv.toFixed(2)}`,
+        );
+      } else {
+        setDragHud(
+          `t=${Math.max(0, drag.originTime + dt).toFixed(2)}s  v=${(drag.originVal + dv).toFixed(2)}`,
+        );
+      }
+      return;
+    }
+
     const keys = next.scalarTracks[drag.channelID];
     if (!keys) return;
     const idx = keys.findIndex((k) => k.id === drag.keyID);
     if (idx < 0) return;
 
-    if (drag.kind === "key") {
-      const nt = quantizeTime(next, xToTime(x), !e.altKey);
-      const nv = yToVal(y);
-      keys[idx] = { ...keys[idx], time: nt, value: nv };
-      keys.sort((a, b) => a.time - b.time);
-      next.scalarTracks[drag.channelID] = keys;
-      anim.replaceActiveClipLive(next);
-      setDragHud(`t=${nt.toFixed(2)}s  v=${nv.toFixed(2)}`);
-    } else if ((drag.kind === "outHandle" || drag.kind === "inHandle") && idx < keys.length - 1) {
+    if ((drag.kind === "outHandle" || drag.kind === "inHandle") && idx < keys.length - 1) {
       const k0 = keys[idx];
       const k1 = keys[idx + 1];
       const dt = Math.max(1e-4, k1.time - k0.time);
@@ -457,11 +573,22 @@ export function AnimationCurveEditor({
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const drag = dragRef.current;
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
+    if (drag && drag.kind === "marquee" && !drag.didMove) {
+      // Quick click on empty space -> scrub playhead & clear selection (unless Shift/Cmd held)
+      anim.setIsPlaying(false);
+      anim.setSourceMode("timeline");
+      anim.setPlayheadTime(Math.min(anim.activeClip.duration, xToTime(drag.startX)));
+      if (!drag.additive) {
+        anim.setSelectedKeyframeIDs(new Set());
+      }
+    }
     dragRef.current = null;
     setDragHud("");
+    drawCanvas.current();
   };
 
   return (
@@ -502,9 +629,17 @@ export function AnimationCurveEditor({
             </button>
           );
         })}
-        {dragHud && (
+        {dragHud ? (
           <span className="ml-auto rounded bg-amber-400 px-1.5 py-0.5 font-mono font-bold text-black">
             {dragHud}
+          </span>
+        ) : anim.selectedKeyframeIDs.size > 1 ? (
+          <span className="ml-auto rounded bg-violet-500/25 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-violet-200">
+            {anim.selectedKeyframeIDs.size} selected · Drag to move · ⌫ delete
+          </span>
+        ) : (
+          <span className="ml-auto text-[9px] text-slate-400">
+            Drag empty space to box-select · Shift+click to toggle
           </span>
         )}
       </div>
@@ -598,7 +733,16 @@ export function AnimationCurveEditor({
                         onPointerDown={(e) => {
                           e.stopPropagation();
                           e.currentTarget.setPointerCapture(e.pointerId);
-                          anim.setSelectedKeyframeIDs(new Set([k.id]));
+                          if (e.shiftKey || e.metaKey || e.ctrlKey) {
+                            anim.setSelectedKeyframeIDs((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(k.id)) next.delete(k.id);
+                              else next.add(k.id);
+                              return next;
+                            });
+                          } else if (!anim.selectedKeyframeIDs.has(k.id)) {
+                            anim.setSelectedKeyframeIDs(new Set([k.id]));
+                          }
                           discreteDragRef.current = {
                             chID,
                             keyID: k.id,

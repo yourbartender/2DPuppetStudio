@@ -958,8 +958,8 @@ export function PuppetStageCanvas({
             } else {
               setActiveOverlayBox(null);
             }
-          } else if (activeOverlayBox !== null) {
-            setActiveOverlayBox(null);
+          } else {
+            setActiveOverlayBox((prev) => (prev !== null ? null : prev));
           }
 
           // Interactive Stage Pins (when Pins button is active!)
@@ -1002,13 +1002,15 @@ export function PuppetStageCanvas({
             setStageEditablePins((prev) => (prev.length > 0 ? [] : prev));
           }
 
-          // Compute Stage IK handles in Animate mode (Torso/Root + L/R Hand + L/R Foot)
+          // Compute Stage IK handles:
+          // - During Recording / Countdown: keep ONLY the amber Torso / Body Move 4-way handle visible
+          //   as a clear puppeteering grip ("move character from here")!
+          // - In Animate mode (idle/scrubbing): show full Torso/Jump + L/R Hand + L/R Foot IK handles.
+          const isRecOrCountdown = Boolean(aCtrl && (aCtrl.isRecording || aCtrl.recordCountdown > 0));
           if (
-            canEditParts &&
             aCtrl &&
-            aCtrl.stageEditMode === "animate" &&
-            isTimelinePose &&
-            !aCtrl.isRecording
+            (isRecOrCountdown ||
+              (canEditParts && aCtrl.stageEditMode === "animate" && isTimelinePose))
           ) {
             const refHeadH = cssH * effectiveRig.characterScale * 0.92 * layout.scaleDelta;
             const refTorsoH = refHeadH * 0.9;
@@ -1026,61 +1028,67 @@ export function PuppetStageCanvas({
                   y: torsoPart.boxH * 0.58,
                 })
               : { x: cssW * 0.5, y: cssH * 0.48 };
-            const lSh = findPivot("leftUpperArm") ?? { x: cssW * 0.43, y: cssH * 0.42 };
-            const rSh = findPivot("rightUpperArm") ?? { x: cssW * 0.57, y: cssH * 0.42 };
-            const lWr = findPivot("leftHand") ?? { x: lSh.x - armSpan * 0.1, y: lSh.y + armSpan * 0.9 };
-            const rWr = findPivot("rightHand") ?? { x: rSh.x + armSpan * 0.1, y: rSh.y + armSpan * 0.9 };
             const nextHandles: StageIKHandlePos[] = [
               {
                 kind: "torsoRoot",
-                label: effectiveRig.pinFeetToGround
-                  ? "Torso / Jump IK (Feet Pinned)"
-                  : "Torso / Body Root IK",
-                color: "#fbbf24",
+                label: isRecOrCountdown
+                  ? "Drag Body Move (Recording)"
+                  : effectiveRig.pinFeetToGround
+                    ? "Torso / Jump IK (Feet Pinned)"
+                    : "Torso / Body Root IK",
+                color: aCtrl.isRecording ? "#f97316" : "#fbbf24",
                 viewPt: matApply(zXf, torsoCenterStage),
                 originStage: torsoCenterStage,
                 spanStage: Math.max(40, cssH * 0.14),
               },
-              {
-                kind: "leftHand",
-                label: "L Hand IK",
-                color: "#34d399",
-                viewPt: matApply(zXf, lWr),
-                originStage: lSh,
-                spanStage: Math.max(40, armSpan),
-              },
-              {
-                kind: "rightHand",
-                label: "R Hand IK",
-                color: "#a78bfa",
-                viewPt: matApply(zXf, rWr),
-                originStage: rSh,
-                spanStage: Math.max(40, armSpan),
-              },
             ];
-            if (effectiveRig.showFullBodyLegs) {
-              const lHip = findPivot("leftThigh") ?? { x: cssW * 0.46, y: cssH * 0.60 };
-              const rHip = findPivot("rightThigh") ?? { x: cssW * 0.54, y: cssH * 0.60 };
-              const lAnk = findPivot("leftFoot") ?? { x: lHip.x, y: lHip.y + legSpan * 0.92 };
-              const rAnk = findPivot("rightFoot") ?? { x: rHip.x, y: rHip.y + legSpan * 0.92 };
+            if (!isRecOrCountdown) {
+              const lSh = findPivot("leftUpperArm") ?? { x: cssW * 0.43, y: cssH * 0.42 };
+              const rSh = findPivot("rightUpperArm") ?? { x: cssW * 0.57, y: cssH * 0.42 };
+              const lWr = findPivot("leftHand") ?? { x: lSh.x - armSpan * 0.1, y: lSh.y + armSpan * 0.9 };
+              const rWr = findPivot("rightHand") ?? { x: rSh.x + armSpan * 0.1, y: rSh.y + armSpan * 0.9 };
               nextHandles.push(
                 {
-                  kind: "leftFoot",
-                  label: "L Foot IK",
-                  color: "#fb923c",
-                  viewPt: matApply(zXf, lAnk),
-                  originStage: { x: lHip.x, y: lHip.y + legSpan * 0.92 },
-                  spanStage: Math.max(40, legSpan),
+                  kind: "leftHand",
+                  label: "L Hand IK",
+                  color: "#34d399",
+                  viewPt: matApply(zXf, lWr),
+                  originStage: lSh,
+                  spanStage: Math.max(40, armSpan),
                 },
                 {
-                  kind: "rightFoot",
-                  label: "R Foot IK",
-                  color: "#f472b6",
-                  viewPt: matApply(zXf, rAnk),
-                  originStage: { x: rHip.x, y: rHip.y + legSpan * 0.92 },
-                  spanStage: Math.max(40, legSpan),
+                  kind: "rightHand",
+                  label: "R Hand IK",
+                  color: "#a78bfa",
+                  viewPt: matApply(zXf, rWr),
+                  originStage: rSh,
+                  spanStage: Math.max(40, armSpan),
                 },
               );
+              if (effectiveRig.showFullBodyLegs) {
+                const lHip = findPivot("leftThigh") ?? { x: cssW * 0.46, y: cssH * 0.60 };
+                const rHip = findPivot("rightThigh") ?? { x: cssW * 0.54, y: cssH * 0.60 };
+                const lAnk = findPivot("leftFoot") ?? { x: lHip.x, y: lHip.y + legSpan * 0.92 };
+                const rAnk = findPivot("rightFoot") ?? { x: rHip.x, y: rHip.y + legSpan * 0.92 };
+                nextHandles.push(
+                  {
+                    kind: "leftFoot",
+                    label: "L Foot IK",
+                    color: "#fb923c",
+                    viewPt: matApply(zXf, lAnk),
+                    originStage: { x: lHip.x, y: lHip.y + legSpan * 0.92 },
+                    spanStage: Math.max(40, legSpan),
+                  },
+                  {
+                    kind: "rightFoot",
+                    label: "R Foot IK",
+                    color: "#f472b6",
+                    viewPt: matApply(zXf, rAnk),
+                    originStage: { x: rHip.x, y: rHip.y + legSpan * 0.92 },
+                    spanStage: Math.max(40, legSpan),
+                  },
+                );
+              }
             }
             setIkHandles(nextHandles);
             setGroundLineViewY(
@@ -2023,7 +2031,7 @@ export function PuppetStageCanvas({
         />
 
         {/* On-Stage Free Transform Box (Cyan = Rig Setup Move/Resize/Rotate | Violet = Animate Keyframe Pose Move/Rotate) */}
-        {canEditParts && store.showStageTransformBox && activeOverlayBox && (
+        {canEditParts && store.showStageTransformBox && activeOverlayBox && !anim?.isRecording && (
           <FreeTransformOverlaySVG
             box={activeOverlayBox}
             stageW={stageSize.w}
@@ -2243,13 +2251,28 @@ export function PuppetStageCanvas({
                       anim.activeClip,
                       anim.playheadTimeRef.current,
                     );
+                    let initRootX = curPose.rootX;
+                    let initRootY = curPose.rootY;
+                    if (h.kind === "torsoRoot" && anim.isRecording) {
+                      if (stageDragActiveDuringRecRef.current) {
+                        initRootX = liveRecordRootOffsetRef.current.x;
+                        initRootY = liveRecordRootOffsetRef.current.y;
+                      } else {
+                        if (anim.sourceMode !== "overdub") {
+                          initRootX = 0;
+                          initRootY = 0;
+                        }
+                        liveRecordRootOffsetRef.current = { x: initRootX, y: initRootY };
+                        stageDragActiveDuringRecRef.current = true;
+                      }
+                    }
                     ikDragRef.current = {
                       kind: h.kind,
                       originStage: h.originStage,
                       spanStage: h.spanStage,
                       startStagePt: stagePt,
-                      startRootX: curPose.rootX,
-                      startRootY: curPose.rootY,
+                      startRootX: initRootX,
+                      startRootY: initRootY,
                       didPushUndo: false,
                     };
                   }}
@@ -2261,8 +2284,6 @@ export function PuppetStageCanvas({
                     const invZ = matInvert(viewZoomTransform(stageSize.w, stageSize.h, zoom));
                     const stagePt = matApply(invZ, pt);
                     const t = anim.playheadTimeRef.current;
-                    const recordUndo = !drag.didPushUndo;
-                    drag.didPushUndo = true;
 
                     if (drag.kind === "torsoRoot") {
                       const dxStage = stagePt.x - drag.startStagePt.x;
@@ -2271,6 +2292,19 @@ export function PuppetStageCanvas({
                       const unitY = Math.max(24, stageSize.h * 0.14);
                       const nextRootX = clamp(drag.startRootX + dxStage / unitX, -12.0, 12.0);
                       const nextRootY = clamp(drag.startRootY + dyStage / unitY, -12.0, 12.0);
+                      if (anim.isRecording) {
+                        // Live recording puppeteering via the amber Body Move handle!
+                        liveRecordRootOffsetRef.current = { x: nextRootX, y: nextRootY };
+                        stageDragActiveDuringRecRef.current = true;
+                        setDragHud({
+                          text: `Rec Move ${Math.round(nextRootX * unitX)}, ${Math.round(nextRootY * unitY)} px`,
+                          x: pt.x,
+                          y: pt.y,
+                        });
+                        return;
+                      }
+                      const recordUndo = !drag.didPushUndo;
+                      drag.didPushUndo = true;
                       anim.mutateActiveClip((clip) => {
                         setScalarKeyframe(clip, CH.rootX, t, nextRootX, "easeInOut", true);
                         setScalarKeyframe(clip, CH.rootY, t, nextRootY, "easeInOut", true);
@@ -2285,6 +2319,8 @@ export function PuppetStageCanvas({
                       setDragHud({ text: label, x: pt.x, y: pt.y });
                       return;
                     }
+                    const recordUndo = !drag.didPushUndo;
+                    drag.didPushUndo = true;
 
                     const ikX = clamp(
                       (stagePt.x - drag.originStage.x) / drag.spanStage,
@@ -3097,10 +3133,14 @@ function computeStageLayout(
   const rollAngle = anim.smoothRoll * rig.headTiltAmount;
   const headTurn = anim.smoothYaw * rig.headTurnParallax;
   const headNod = anim.smoothPitch * rig.headTurnParallax;
-  const bodyTurn =
-    timelineOverrides?.bodyTurn !== undefined
-      ? timelineOverrides.bodyTurn * Math.max(0.5, rig.headTurnParallax * rig.bodyTurnAmount)
-      : headTurn * rig.bodyTurnAmount;
+  // Independent 2.5D Body & Pelvis Parallax driven by rig.bodyTurnAmount (decoupled from headTurnParallax!)
+  const bodyTurn = clamp(
+    (timelineOverrides?.bodyTurn !== undefined ? timelineOverrides.bodyTurn : anim.smoothYaw) *
+      rig.bodyTurnAmount,
+    -2.2,
+    2.2,
+  );
+  const bodyPitch = clamp(anim.smoothPitch * rig.bodyTurnAmount, -1.6, 1.6);
 
   const pose = activeFrame.poseLandmarks;
   const poseFresh = activeFrame.poseJointFresh;
@@ -3129,7 +3169,7 @@ function computeStageLayout(
     }
   }
 
-  let torsoRoll = rollAngle * 0.22 + bodyTurn * 0.08;
+  let torsoRoll = rollAngle * 0.22 + bodyTurn * 0.1;
   const lsPt = posePt(leftShIdx);
   const rsPt = posePt(rightShIdx);
   if (timelineOverrides?.torsoRollRad !== undefined) {
@@ -3208,8 +3248,9 @@ function computeStageLayout(
   const torsoAspect =
     (torsoImg?.naturalWidth ?? 512) / Math.max(1, torsoImg?.naturalHeight ?? 440);
   const refTorsoH = refHeadH * torsoHeightFactor;
-  const torsoH = refTorsoH * (rig.partHeightScale.torso ?? 1);
-  const torsoPerspectiveScaleX = Math.max(0.84, 1 - Math.abs(bodyTurn) * 0.06);
+  const torsoPerspectiveScaleY = clamp(1 - Math.abs(bodyPitch) * 0.06, 0.88, 1.0);
+  const torsoH = refTorsoH * torsoPerspectiveScaleY * (rig.partHeightScale.torso ?? 1);
+  const torsoPerspectiveScaleX = clamp(1 - Math.abs(bodyTurn) * 0.16, 0.66, 1.0);
   const torsoW = torsoH * torsoAspect * torsoPerspectiveScaleX * (rig.partWidthScale.torso ?? 1);
 
   const followMove = rig.followChildrenOnMove;
@@ -3229,9 +3270,14 @@ function computeStageLayout(
   const chainTorsoRoll = torsoRoll + torsoChainRotRad;
 
   const torsoUVToStage = (uv: Point, depthFactor = 0): Point => {
-    const turnOffsetX = bodyTurn * torsoW * 0.055 * depthFactor;
-    const lx = (uv.x - neckMountUV.x) * torsoW + turnOffsetX;
-    const ly = (uv.y - neckMountUV.y) * torsoH;
+    const dxCenter = uv.x - 0.5;
+    // Cylindrical 2.5D turn: chest/shoulders wrap around turning torso, far edge tucks subtly behind
+    const cylShiftX = bodyTurn * torsoW * 0.13 * depthFactor;
+    const farEdgeTuck =
+      -Math.sign(bodyTurn) * Math.abs(dxCenter) * Math.abs(bodyTurn) * torsoW * 0.1 * Math.abs(depthFactor);
+    const pitchTiltY = -dxCenter * bodyPitch * torsoH * 0.08 * depthFactor;
+    const lx = (uv.x - neckMountUV.x) * torsoW + cylShiftX + farEdgeTuck;
+    const ly = (uv.y - neckMountUV.y) * torsoH + pitchTiltY;
     const c = Math.cos(chainTorsoRoll);
     const s = Math.sin(chainTorsoRoll);
     return {
@@ -3240,9 +3286,9 @@ function computeStageLayout(
     };
   };
 
-  const leftShoulderStage = torsoUVToStage(lShoulderUV, 0.8);
-  const rightShoulderStage = torsoUVToStage(rShoulderUV, 0.8);
-  const waistStage = torsoUVToStage(waistUV, -0.3);
+  const leftShoulderStage = torsoUVToStage(lShoulderUV, 0.9);
+  const rightShoulderStage = torsoUVToStage(rShoulderUV, 0.9);
+  const waistStage = torsoUVToStage(waistUV, -0.55);
 
   const partsBySlot: Partial<Record<PuppetPartSlot, PlacedStagePart>> = {};
   const stagePins: { point: Point; color: string }[] = [];
@@ -3662,7 +3708,7 @@ function computeStageLayout(
     const tOffX = rig.partOffsetX.tail ?? 0;
     const tOffY = rig.partOffsetY.tail ?? 0;
     const tailAttach: Point = {
-      x: waistStage.x - bodyTurn * torsoW * 0.09 + tOffX * offsetUnit,
+      x: waistStage.x - bodyTurn * torsoW * 0.2 + tOffX * offsetUnit,
       y: waistStage.y + tOffY * offsetUnit,
     };
     const idleWag = timelineOverrides?.suppressTailIdle
@@ -3671,7 +3717,7 @@ function computeStageLayout(
     const keyedTailSway = timelineOverrides?.tailSwayRad ?? 0;
     const wagAngle =
       idleWag -
-      bodyTurn * 0.18 +
+      bodyTurn * 0.24 +
       chainTorsoRoll * 0.5 +
       keyedTailSway +
       ((rig.partRotationOffset.tail ?? 0) * Math.PI) / 180;
@@ -3708,7 +3754,7 @@ function computeStageLayout(
   if (rig.showFullBodyLegs) {
     const pelvisImg = images.pelvis;
     const hasPelvis = rig.partEnabled.pelvis && Boolean(pelvisImg);
-    const pelvisRoll = torsoRoll * 0.5;
+    const pelvisRoll = torsoRoll * 0.5 - bodyTurn * 0.04;
     const pOffX = rig.partOffsetX.pelvis ?? 0;
     const pOffY = rig.partOffsetY.pelvis ?? 0;
     const pelvisChainMove: Point =
@@ -3721,18 +3767,20 @@ function computeStageLayout(
     const pelvisChainRotRad = followRotate ? pelvisManualRotRad : 0;
     const parentLegRotRad = torsoChainRotRad + pelvisChainRotRad;
 
+    const pelvisPerspectiveScaleX = clamp(1 - Math.abs(bodyTurn) * 0.14, 0.7, 1.0);
     const refPelvisH = refTorsoH * 0.44 * (rig.partHeightScale.pelvis ?? 1);
     const pelvisAspect =
       (pelvisImg?.naturalWidth ?? 360) / Math.max(1, pelvisImg?.naturalHeight ?? 180);
     const pelvisW =
-      refPelvisH * pelvisAspect * torsoPerspectiveScaleX * (rig.partWidthScale.pelvis ?? 1);
+      refPelvisH * pelvisAspect * pelvisPerspectiveScaleX * (rig.partWidthScale.pelvis ?? 1);
     const waistJointUV = getPin(rig, "pelvis", "waistJoint");
     const lHipUV = getPin(rig, "pelvis", "leftHip");
     const rHipUV = getPin(rig, "pelvis", "rightHip");
+    const pelvisParallaxX = -bodyTurn * torsoW * 0.05;
 
     if (hasPelvis && pelvisImg) {
       const pPivot: Point = {
-        x: waistStage.x + pOffX * offsetUnit,
+        x: waistStage.x + pelvisParallaxX + pOffX * offsetUnit,
         y: waistStage.y + pOffY * offsetUnit,
       };
       const xfData = makeAnchoredTransform(
@@ -3770,13 +3818,16 @@ function computeStageLayout(
         if (torsoHip) return torsoUVToStage({ x: torsoHip.x, y: torsoHip.y }, 0.4);
         return torsoUVToStage({ x: uv.x < 0.5 ? 0.34 : 0.66, y: 0.88 }, 0.4);
       }
-      const lx = (uv.x - waistJointUV.x) * pelvisW;
-      const ly = (uv.y - waistJointUV.y) * refPelvisH;
+      const dxHip = uv.x - 0.5;
+      const hipParallaxX = bodyTurn * pelvisW * 0.09;
+      const hipPitchY = -dxHip * bodyPitch * refPelvisH * 0.1;
+      const lx = (uv.x - waistJointUV.x) * pelvisW + hipParallaxX;
+      const ly = (uv.y - waistJointUV.y) * refPelvisH + hipPitchY;
       const effRoll = pelvisRoll + parentLegRotRad;
       const c = Math.cos(effRoll);
       const s = Math.sin(effRoll);
       return {
-        x: waistStage.x + pelvisChainMove.x + lx * c - ly * s,
+        x: waistStage.x + pelvisParallaxX + pelvisChainMove.x + lx * c - ly * s,
         y: waistStage.y + pelvisChainMove.y + lx * s + ly * c,
       };
     };
@@ -3996,6 +4047,8 @@ function computeStageLayout(
         ? shinEnd
         : { x: kneeForChild.x + shinVecRot.x, y: kneeForChild.y + shinVecRot.y };
 
+      // Near/far 2.5D depth scaling as the pelvis/body turns
+      const legSideDepth = clamp(1 + (side.isRight ? -bodyTurn : bodyTurn) * 0.075, 0.85, 1.15);
       const thighPart = buildLimbSegmentPart(
         rig,
         images,
@@ -4005,7 +4058,7 @@ function computeStageLayout(
         thighStart,
         thighEnd,
         baseThighLen,
-        legThickMult,
+        legThickMult * legSideDepth,
         false,
         thighLocalRot,
       );
@@ -4025,7 +4078,7 @@ function computeStageLayout(
           shinStart,
           shinEnd,
           baseShinLen,
-          legThickMult,
+          legThickMult * legSideDepth,
           false,
           shinLocalRot,
         );
@@ -4536,10 +4589,12 @@ function computeStageLayout(
     }
     stagePins.push({ point: wristStage, color: "#fb923c" });
 
+    // Near/far 2.5D depth scaling as torso turns (near shoulder/arm grows subtly closer, far recedes)
+    const armSideDepth = clamp(1 + (side.isLeft ? bodyTurn : -bodyTurn) * 0.075, 0.85, 1.15);
     if (hasForearm) {
       // Taper depth perspective seamlessly down the arm chain (upper arm 25%, forearm 55%, hand 100%)
-      const upperDepthThick = armThickMult * (1 + (handDepthScale - 1) * 0.25);
-      const foreDepthThick = armThickMult * (1 + (handDepthScale - 1) * 0.55);
+      const upperDepthThick = armThickMult * armSideDepth * (1 + (handDepthScale - 1) * 0.25);
+      const foreDepthThick = armThickMult * armSideDepth * (1 + (handDepthScale - 1) * 0.55);
       const upperPart = buildLimbSegmentPart(
         rig,
         images,

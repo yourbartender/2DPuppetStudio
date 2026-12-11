@@ -846,13 +846,22 @@ export function PuppetStudioInspector({
                 onChange={(v) => store.updateRig((p) => ({ ...p, headTiltAmount: v }))}
               />
               <CompactSlider
-                label="2.5D Turn Parallax"
+                label="2.5D Head Turn Parallax"
                 value={rig.headTurnParallax}
                 min={0}
-                max={2}
+                max={2.5}
                 step={0.05}
                 format={(v) => `${Math.round(v * 100)}%`}
                 onChange={(v) => store.updateRig((p) => ({ ...p, headTurnParallax: v }))}
+              />
+              <CompactSlider
+                label="2.5D Body & Pelvis Parallax"
+                value={rig.bodyTurnAmount}
+                min={0}
+                max={2.5}
+                step={0.05}
+                format={(v) => (v <= 0.01 ? "0% (Flat 2D)" : `${Math.round(v * 100)}%`)}
+                onChange={(v) => store.updateRig((p) => ({ ...p, bodyTurnAmount: v }))}
               />
               <CompactSlider
                 label="Head / Camera Depth Scale"

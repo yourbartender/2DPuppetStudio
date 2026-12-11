@@ -1770,7 +1770,7 @@ public struct PuppetStageView: View {
 
         let off = puppet.partOffset(for: .tail)
         let tailAttach = CGPoint(
-            x: waistStage.x - bodyTurn * torsoW * 0.09 + (off.width + extraOffset.width) * offsetUnit,
+            x: waistStage.x - bodyTurn * torsoW * 0.20 + (off.width + extraOffset.width) * offsetUnit,
             y: waistStage.y + (off.height + extraOffset.height) * offsetUnit
         )
         let idleWag: CGFloat = allowIdleMotion ? CGFloat(sin(time * 2.6)) * 0.07 * CGFloat(puppet.idleMotionAmount) : 0.0
@@ -2471,7 +2471,8 @@ public struct PuppetStageView: View {
         let rollAngle: CGFloat = CGFloat(pose.headRoll) * CGFloat(puppet.headTiltAmount)
         let headTurn: CGFloat = CGFloat(pose.headYaw) * CGFloat(puppet.headTurnParallax)
         let headNod: CGFloat = CGFloat(pose.headPitch) * CGFloat(puppet.headTurnParallax)
-        let bodyTurn: CGFloat = CGFloat(pose.bodyTurn) * CGFloat(puppet.headTurnParallax) * CGFloat(puppet.bodyTurnAmount)
+        let bodyTurn: CGFloat = max(-2.2, min(2.2, CGFloat(pose.bodyTurn) * CGFloat(puppet.bodyTurnAmount)))
+        let bodyPitch: CGFloat = max(-1.6, min(1.6, CGFloat(pose.headPitch) * CGFloat(puppet.bodyTurnAmount)))
         let torsoRoll: CGFloat = CGFloat(pose.torsoRoll)
 
         let baseCenterY: CGFloat = puppet.showFullBodyLegs ? 0.36 : 0.62
@@ -2531,8 +2532,9 @@ public struct PuppetStageView: View {
         let torsoImg = puppet.partImages[.torso]
         let torsoAspect: CGFloat = (torsoImg?.size.width ?? 512.0) / max(1.0, torsoImg?.size.height ?? 440.0)
         let refTorsoH: CGFloat = refHeadH * torsoHeightFactor
-        let torsoH: CGFloat = refTorsoH * puppet.partHeight(for: .torso)
-        let torsoPerspectiveScaleX: CGFloat = max(0.84, 1.0 - abs(bodyTurn) * 0.06)
+        let torsoPerspectiveScaleY: CGFloat = max(0.88, min(1.0, 1.0 - abs(bodyPitch) * 0.06))
+        let torsoH: CGFloat = refTorsoH * torsoPerspectiveScaleY * puppet.partHeight(for: .torso)
+        let torsoPerspectiveScaleX: CGFloat = max(0.66, min(1.0, 1.0 - abs(bodyTurn) * 0.16))
         let torsoW: CGFloat = torsoH * torsoAspect * torsoPerspectiveScaleX * puppet.partWidth(for: .torso)
 
         let followMove: Bool = puppet.followChildrenOnMove
@@ -2555,9 +2557,13 @@ public struct PuppetStageView: View {
         let chainTorsoRoll: CGFloat = torsoRoll + torsoChainRotRad
 
         func torsoUVToStage(_ uv: CGPoint, depthFactor: CGFloat = 0.0) -> CGPoint {
-            let turnOffsetX: CGFloat = bodyTurn * torsoW * 0.055 * depthFactor
-            let localX: CGFloat = (uv.x - neckMountUV.x) * torsoW + turnOffsetX
-            let localY: CGFloat = (uv.y - neckMountUV.y) * torsoH
+            let dxCenter: CGFloat = uv.x - 0.5
+            let turnSign: CGFloat = bodyTurn >= 0 ? 1.0 : -1.0
+            let cylShiftX: CGFloat = bodyTurn * torsoW * 0.13 * depthFactor
+            let farEdgeTuck: CGFloat = -turnSign * abs(dxCenter) * abs(bodyTurn) * torsoW * 0.10 * abs(depthFactor)
+            let pitchTiltY: CGFloat = -dxCenter * bodyPitch * torsoH * 0.08 * depthFactor
+            let localX: CGFloat = (uv.x - neckMountUV.x) * torsoW + cylShiftX + farEdgeTuck
+            let localY: CGFloat = (uv.y - neckMountUV.y) * torsoH + pitchTiltY
             let cosA: CGFloat = cos(chainTorsoRoll)
             let sinA: CGFloat = sin(chainTorsoRoll)
             return CGPoint(
@@ -2566,9 +2572,9 @@ public struct PuppetStageView: View {
             )
         }
 
-        let leftShoulderStage = torsoUVToStage(lShoulderUV, depthFactor: 0.8)
-        let rightShoulderStage = torsoUVToStage(rShoulderUV, depthFactor: 0.8)
-        let waistStage = torsoUVToStage(waistUV, depthFactor: -0.3)
+        let leftShoulderStage = torsoUVToStage(lShoulderUV, depthFactor: 0.9)
+        let rightShoulderStage = torsoUVToStage(rShoulderUV, depthFactor: 0.9)
+        let waistStage = torsoUVToStage(waistUV, depthFactor: -0.55)
 
         var partsBySlot: [PuppetPartSlot: PlacedStagePart] = [:]
         var stagePins: [(point: CGPoint, color: Color)] = []
@@ -3154,7 +3160,8 @@ public struct PuppetStageView: View {
         let rollAngle: CGFloat = CGFloat(fm.roll) * CGFloat(puppet.headTiltAmount)
         let headTurn: CGFloat = CGFloat(fm.yaw) * CGFloat(puppet.headTurnParallax)
         let headNod: CGFloat = CGFloat(fm.pitch) * CGFloat(puppet.headTurnParallax)
-        let bodyTurn: CGFloat = headTurn * CGFloat(puppet.bodyTurnAmount)
+        let bodyTurn: CGFloat = max(-2.2, min(2.2, CGFloat(fm.yaw) * CGFloat(puppet.bodyTurnAmount)))
+        let bodyPitch: CGFloat = max(-1.6, min(1.6, CGFloat(fm.pitch) * CGFloat(puppet.bodyTurnAmount)))
 
         let pose = activeFrame.poseLandmarks
         let poseFresh = activeFrame.poseJointFresh
@@ -3247,8 +3254,9 @@ public struct PuppetStageView: View {
         let torsoImg = puppet.partImages[.torso]
         let torsoAspect: CGFloat = (torsoImg?.size.width ?? 512.0) / max(1.0, torsoImg?.size.height ?? 440.0)
         let refTorsoH: CGFloat = refHeadH * torsoHeightFactor
-        let torsoH: CGFloat = refTorsoH * puppet.partHeight(for: .torso)
-        let torsoPerspectiveScaleX: CGFloat = max(0.84, 1.0 - abs(bodyTurn) * 0.06)
+        let torsoPerspectiveScaleY: CGFloat = max(0.88, min(1.0, 1.0 - abs(bodyPitch) * 0.06))
+        let torsoH: CGFloat = refTorsoH * torsoPerspectiveScaleY * puppet.partHeight(for: .torso)
+        let torsoPerspectiveScaleX: CGFloat = max(0.66, min(1.0, 1.0 - abs(bodyTurn) * 0.16))
         let torsoW: CGFloat = torsoH * torsoAspect * torsoPerspectiveScaleX * puppet.partWidth(for: .torso)
 
         let followMove: Bool = puppet.followChildrenOnMove
@@ -3269,9 +3277,13 @@ public struct PuppetStageView: View {
         let chainTorsoRoll: CGFloat = torsoRoll + torsoChainRotRad
 
         func torsoUVToStage(_ uv: CGPoint, depthFactor: CGFloat = 0.0) -> CGPoint {
-            let turnOffsetX: CGFloat = bodyTurn * torsoW * 0.055 * depthFactor
-            let localX: CGFloat = (uv.x - neckMountUV.x) * torsoW + turnOffsetX
-            let localY: CGFloat = (uv.y - neckMountUV.y) * torsoH
+            let dxCenter: CGFloat = uv.x - 0.5
+            let turnSign: CGFloat = bodyTurn >= 0 ? 1.0 : -1.0
+            let cylShiftX: CGFloat = bodyTurn * torsoW * 0.13 * depthFactor
+            let farEdgeTuck: CGFloat = -turnSign * abs(dxCenter) * abs(bodyTurn) * torsoW * 0.10 * abs(depthFactor)
+            let pitchTiltY: CGFloat = -dxCenter * bodyPitch * torsoH * 0.08 * depthFactor
+            let localX: CGFloat = (uv.x - neckMountUV.x) * torsoW + cylShiftX + farEdgeTuck
+            let localY: CGFloat = (uv.y - neckMountUV.y) * torsoH + pitchTiltY
             let cosA: CGFloat = cos(chainTorsoRoll)
             let sinA: CGFloat = sin(chainTorsoRoll)
             return CGPoint(
@@ -3280,9 +3292,9 @@ public struct PuppetStageView: View {
             )
         }
 
-        let leftShoulderStage = torsoUVToStage(lShoulderUV, depthFactor: 0.8)
-        let rightShoulderStage = torsoUVToStage(rShoulderUV, depthFactor: 0.8)
-        let waistStage = torsoUVToStage(waistUV, depthFactor: -0.3)
+        let leftShoulderStage = torsoUVToStage(lShoulderUV, depthFactor: 0.9)
+        let rightShoulderStage = torsoUVToStage(rShoulderUV, depthFactor: 0.9)
+        let waistStage = torsoUVToStage(waistUV, depthFactor: -0.55)
 
         var partsBySlot: [PuppetPartSlot: PlacedStagePart] = [:]
         var stagePins: [(point: CGPoint, color: Color)] = []
@@ -5168,7 +5180,7 @@ public struct PuppetStudioView: View {
             PuppetSliderRow(label: "HEAD / CAMERA DEPTH SCALE", value: $puppet.headScaleAmount, range: 0...1.5)
             PuppetSliderRow(label: "HEAD TILT (ROLL)", value: $puppet.headTiltAmount, range: 0...2.0)
             PuppetSliderRow(label: "2.5D HEAD TURN PARALLAX", value: $puppet.headTurnParallax, range: 0...2.5)
-            PuppetSliderRow(label: "2.5D BODY & TAIL TURN", value: $puppet.bodyTurnAmount, range: 0...2.0)
+            PuppetSliderRow(label: "2.5D BODY & PELVIS PARALLAX", value: $puppet.bodyTurnAmount, range: 0...2.5)
             PuppetSliderRow(label: "JAW OPEN STRETCH", value: $puppet.jawWarpAmount, range: 0...2.5)
             PuppetSliderRow(label: "EYEBROW / EAR LIFT", value: $puppet.browWarpAmount, range: 0...2.5)
             PuppetSliderRow(label: "HUMAN ANATOMY CONSTRAINTS", value: $puppet.humanAnatomyConstraints, range: 0.0...1.0)
@@ -6689,6 +6701,9 @@ public struct PuppetSheetImporterModal: View {
     private func autoMapDetectedIslands() {
         guard !islands.isEmpty else { return }
         puppet.recordUndoSnapshot()
+        // Clear previous character's parts so missing slots (e.g. tail) are never inherited
+        puppet.clearAllPartGraphics()
+        mappedIslandSlots.removeAll()
 
         let sortedByY = islands.sorted { $0.normalizedRect.midY < $1.normalizedRect.midY }
         let sortedByArea = islands.sorted { ($0.normalizedRect.width * $0.normalizedRect.height) > ($1.normalizedRect.width * $1.normalizedRect.height) }

@@ -1,6 +1,7 @@
 import React, { useRef, useState } from "react";
 import { X, Upload, Scissors, Sparkles } from "lucide-react";
 import {
+  ALL_PUPPET_SLOTS,
   PUPPET_SLOT_META,
   type PuppetPartSlot,
   type PuppetStore,
@@ -25,6 +26,8 @@ export function SheetImporterModal({ open, onClose, store }: SheetImporterModalP
   const [assignments, setAssignments] = useState<Record<string, PuppetPartSlot | "">>({});
   const [removeBg, setRemoveBg] = useState(true);
   const [tolerance, setTolerance] = useState(36);
+  const [clearUnmapped, setClearUnmapped] = useState(true);
+  const [sheetName, setSheetName] = useState<string>("");
 
   if (!open) return null;
 
@@ -38,6 +41,8 @@ export function SheetImporterModal({ open, onClose, store }: SheetImporterModalP
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
+    setSheetName(file.name.replace(/\.[^.]+$/, "").trim());
+    setClearUnmapped(true);
     const reader = new FileReader();
     reader.onload = () => {
       const url = reader.result as string;
@@ -65,15 +70,52 @@ export function SheetImporterModal({ open, onClose, store }: SheetImporterModalP
   };
 
   const handleApply = () => {
-    let count = 0;
-    for (const isl of islands) {
-      const target = assignments[isl.id];
-      if (target) {
-        store.setPartImage(target, isl.dataUrl, `Sheet Cut (${isl.id})`);
-        count++;
+    const mapped = islands
+      .map((isl) => ({ isl, target: assignments[isl.id] }))
+      .filter((x): x is { isl: SheetIsland; target: PuppetPartSlot } => Boolean(x.target));
+    if (mapped.length === 0) return;
+
+    store.updateRig((prev) => {
+      const nextUrls: Partial<Record<PuppetPartSlot, string>> = clearUnmapped
+        ? {}
+        : { ...prev.partDataUrls };
+      const nextNames: Partial<Record<PuppetPartSlot, string>> = clearUnmapped
+        ? {}
+        : { ...prev.partFileNames };
+      const nextEnabled: Record<PuppetPartSlot, boolean> = { ...prev.partEnabled };
+      if (clearUnmapped) {
+        for (const s of ALL_PUPPET_SLOTS) nextEnabled[s] = false;
       }
-    }
-    if (count > 0) onClose();
+      for (const { isl, target } of mapped) {
+        nextUrls[target] = isl.dataUrl;
+        nextNames[target] = `Sheet Cut (${isl.id})`;
+        nextEnabled[target] = true;
+      }
+      const nextWidthScale = clearUnmapped ? {} : { ...prev.partWidthScale };
+      const nextHeightScale = clearUnmapped ? {} : { ...prev.partHeightScale };
+      const nextRotOffset = clearUnmapped ? {} : { ...prev.partRotationOffset };
+      const nextFlipH = clearUnmapped ? {} : { ...prev.partFlipH };
+      const nextFlipV = clearUnmapped ? {} : { ...prev.partFlipV };
+      const nextOffsetX = clearUnmapped ? {} : { ...prev.partOffsetX };
+      const nextOffsetY = clearUnmapped ? {} : { ...prev.partOffsetY };
+      return {
+        ...prev,
+        characterName: clearUnmapped && sheetName ? sheetName : prev.characterName,
+        partDataUrls: nextUrls,
+        partFileNames: nextNames,
+        partEnabled: nextEnabled,
+        partWidthScale: nextWidthScale,
+        partHeightScale: nextHeightScale,
+        partRotationOffset: nextRotOffset,
+        partFlipH: nextFlipH,
+        partFlipV: nextFlipV,
+        partOffsetX: nextOffsetX,
+        partOffsetY: nextOffsetY,
+        stageOffsetX: clearUnmapped ? 0 : prev.stageOffsetX,
+        stageOffsetY: clearUnmapped ? 0 : prev.stageOffsetY,
+      };
+    }, true);
+    onClose();
   };
 
   const assignedCount = Object.values(assignments).filter(Boolean).length;
@@ -228,10 +270,21 @@ export function SheetImporterModal({ open, onClose, store }: SheetImporterModalP
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-between border-t border-white/10 bg-black/25 px-5 py-3">
-          <span className="text-xs text-muted-foreground">
-            {assignedCount} part{assignedCount === 1 ? "" : "s"} assigned
-          </span>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/10 bg-black/25 px-5 py-3">
+          <div className="flex items-center gap-4">
+            <span className="text-xs text-muted-foreground">
+              {assignedCount} part{assignedCount === 1 ? "" : "s"} assigned
+            </span>
+            <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground">
+              <input
+                type="checkbox"
+                checked={clearUnmapped}
+                onChange={(e) => setClearUnmapped(e.target.checked)}
+                className="accent-amber-500"
+              />
+              Clear unmapped parts (fresh puppet)
+            </label>
+          </div>
           <div className="flex items-center gap-2">
             <button
               type="button"

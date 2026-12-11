@@ -1121,7 +1121,12 @@ export function PuppetStudioApp() {
         open={showNewModal}
         onClose={() => setShowNewModal(false)}
         store={store}
-        onOpenPSD={() => setShowPSDModal(true)}
+        onOpenPSD={() => {
+          setCachedPSD(null);
+          setCachedPSDSlots({});
+          setCachedPSDEnabled({});
+          setShowPSDModal(true);
+        }}
         onOpenSheet={() => setShowSheetModal(true)}
       />
 

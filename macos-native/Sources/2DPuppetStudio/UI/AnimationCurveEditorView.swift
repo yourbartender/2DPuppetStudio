@@ -12,7 +12,16 @@ public struct AnimationCurveEditorView: View {
     @State private var hiddenChannels: Set<String> = []
     @State private var activeKeyDrag: KeyDragState? = nil
     @State private var activeHandleDrag: HandleDragState? = nil
+    @State private var marqueeState: MarqueeState? = nil
     @State private var dragReadout: String = ""
+
+    private struct MarqueeState {
+        let startLocation: CGPoint
+        var currentLocation: CGPoint
+        let baseSelection: Set<String>
+        let additive: Bool
+        var didDrag: Bool
+    }
 
     private struct KeyDragState {
         let channelID: String
@@ -20,6 +29,8 @@ public struct AnimationCurveEditorView: View {
         let startTime: Double
         let startValue: Double
         let startLocation: CGPoint
+        let baseClip: AnimationClip
+        let selectedKeyIDs: Set<String>
         let snapshotPushed: Bool
     }
 
@@ -285,12 +296,37 @@ public struct AnimationCurveEditorView: View {
                                     yToVal: yToVal
                                 )
                             }
-                            .onEnded { _ in
+                            .onEnded { value in
+                                if let mq = marqueeState, !mq.didDrag {
+                                    // Quick click on empty space -> scrub playhead & clear selection
+                                    anim.isPlaying = false
+                                    anim.playheadTime = max(0.0, min(anim.activeClip.duration, xToTime(value.startLocation.x)))
+                                    if !mq.additive {
+                                        anim.selectedKeyframeIDs.removeAll()
+                                    }
+                                }
                                 activeKeyDrag = nil
                                 activeHandleDrag = nil
+                                marqueeState = nil
                                 dragReadout = ""
                             }
                     )
+                    .overlay(alignment: .topLeading) {
+                        if let mq = marqueeState, mq.didDrag {
+                            let rx = min(mq.startLocation.x, mq.currentLocation.x)
+                            let ry = min(mq.startLocation.y, mq.currentLocation.y)
+                            let rw = abs(mq.currentLocation.x - mq.startLocation.x)
+                            let rh = abs(mq.currentLocation.y - mq.startLocation.y)
+                            Rectangle()
+                                .fill(Color.purple.opacity(0.20))
+                                .overlay(
+                                    Rectangle().stroke(Color.purple.opacity(0.9), style: StrokeStyle(lineWidth: 1.25, dash: [4, 3]))
+                                )
+                                .frame(width: rw, height: rh)
+                                .offset(x: rx, y: ry)
+                                .allowsHitTesting(false)
+                        }
+                    }
 
                     TimelinePlayheadLineView(
                         clock: anim.playheadClock,
@@ -398,20 +434,72 @@ public struct AnimationCurveEditorView: View {
             return
         }
 
-        // Continue an active keyframe dot drag
-        if let kDrag = activeKeyDrag {
-            let targetT = anim.activeClip.quantizeTime(xToTime(loc.x), snap: !optHeld)
-            let targetV = yToVal(loc.y)
-            anim.mutateActiveClip(recordUndo: false) { clip in
-                guard var keys = clip.scalarTracks[kDrag.channelID],
-                      let idx = keys.firstIndex(where: { $0.id == kDrag.keyID }) else { return }
-                keys[idx].time = targetT
-                keys[idx].value = targetV
-                keys.sort { $0.time < $1.time }
-                clip.scalarTracks[kDrag.channelID] = keys
-                clip.duration = max(clip.duration, targetT + 0.5)
+        // Continue an active marquee box-selection
+        if var mq = marqueeState {
+            mq.currentLocation = loc
+            if !mq.didDrag && hypot(loc.x - mq.startLocation.x, loc.y - mq.startLocation.y) >= 4.0 {
+                mq.didDrag = true
             }
-            dragReadout = String(format: "t=%.2fs  v=%.3f", targetT, targetV)
+            marqueeState = mq
+            if mq.didDrag {
+                let minX = min(mq.startLocation.x, loc.x)
+                let maxX = max(mq.startLocation.x, loc.x)
+                let minY = min(mq.startLocation.y, loc.y)
+                let maxY = max(mq.startLocation.y, loc.y)
+                var hitSet = mq.additive ? mq.baseSelection : Set<String>()
+                for spec in visibleSpecs {
+                    guard let keys = anim.activeClip.scalarTracks[spec.id] else { continue }
+                    for k in keys {
+                        let kx = timeToX(k.time)
+                        let ky = valToY(k.value)
+                        if kx >= minX && kx <= maxX && ky >= minY && ky <= maxY {
+                            hitSet.insert(k.id)
+                        }
+                    }
+                }
+                anim.selectedKeyframeIDs = hitSet
+                dragReadout = hitSet.isEmpty ? "" : "Selected \(hitSet.count) key\(hitSet.count == 1 ? "" : "s")"
+            }
+            return
+        }
+
+        // Continue an active keyframe dot drag (supports single & multi-key drag!)
+        if let kDrag = activeKeyDrag {
+            let targetT = kDrag.baseClip.quantizeTime(xToTime(loc.x), snap: !optHeld)
+            let targetV = yToVal(loc.y)
+            var dt = targetT - kDrag.startTime
+            var dv = targetV - kDrag.startValue
+            if NSEvent.modifierFlags.contains(.shift) {
+                if abs(loc.x - kDrag.startLocation.x) >= abs(loc.y - kDrag.startLocation.y) {
+                    dv = 0
+                } else {
+                    dt = 0
+                }
+            }
+            let selIDs = kDrag.selectedKeyIDs
+            var movedCount = 0
+            anim.mutateActiveClip(recordUndo: false) { clip in
+                clip = kDrag.baseClip
+                for (ch, origKeys) in clip.scalarTracks {
+                    var updated = origKeys
+                    var touched = false
+                    for i in updated.indices where selIDs.contains(updated[i].id) {
+                        touched = true
+                        movedCount += 1
+                        updated[i].time = clip.quantizeTime(max(0.0, updated[i].time + dt), snap: !optHeld)
+                        updated[i].value += dv
+                    }
+                    if touched {
+                        updated.sort { $0.time < $1.time }
+                        clip.scalarTracks[ch] = updated
+                    }
+                }
+            }
+            if movedCount > 1 {
+                dragReadout = String(format: "%d keys  Δt=%+.2fs  Δv=%+.2f", movedCount, dt, dv)
+            } else {
+                dragReadout = String(format: "t=%.2fs  v=%.3f", max(0.0, kDrag.startTime + dt), kDrag.startValue + dv)
+            }
             return
         }
 
@@ -454,13 +542,13 @@ public struct AnimationCurveEditorView: View {
         }
 
         // Hit test 2: Keyframe dots
-        let shiftHeld = NSEvent.modifierFlags.contains(.shift)
+        let shiftOrCmdHeld = NSEvent.modifierFlags.contains(.shift) || NSEvent.modifierFlags.contains(.command)
         for spec in visibleSpecs {
             guard let keys = anim.activeClip.scalarTracks[spec.id] else { continue }
             for k in keys {
                 let pt = CGPoint(x: timeToX(k.time), y: valToY(k.value))
                 if hypot(value.startLocation.x - pt.x, value.startLocation.y - pt.y) <= 11 {
-                    if shiftHeld {
+                    if shiftOrCmdHeld {
                         if anim.selectedKeyframeIDs.contains(k.id) {
                             anim.selectedKeyframeIDs.remove(k.id)
                         } else {
@@ -469,13 +557,17 @@ public struct AnimationCurveEditorView: View {
                     } else if !anim.selectedKeyframeIDs.contains(k.id) {
                         anim.selectedKeyframeIDs = [k.id]
                     }
-                    anim.pushUndoSnapshot(anim.activeClip)
+                    let dragSel = anim.selectedKeyframeIDs.contains(k.id) ? anim.selectedKeyframeIDs : Set([k.id])
+                    let snapshot = anim.activeClip
+                    anim.pushUndoSnapshot(snapshot)
                     activeKeyDrag = KeyDragState(
                         channelID: spec.id,
                         keyID: k.id,
                         startTime: k.time,
                         startValue: k.value,
                         startLocation: value.startLocation,
+                        baseClip: snapshot,
+                        selectedKeyIDs: dragSel,
                         snapshotPushed: true
                     )
                     return
@@ -483,9 +575,14 @@ public struct AnimationCurveEditorView: View {
             }
         }
 
-        // Fallback: scrub playhead horizontally
-        anim.isPlaying = false
-        anim.playheadTime = max(0.0, min(anim.activeClip.duration, xToTime(loc.x)))
+        // Empty space: drag = Marquee box-select keyframes, click (no drag) = scrub playhead!
+        marqueeState = MarqueeState(
+            startLocation: value.startLocation,
+            currentLocation: loc,
+            baseSelection: anim.selectedKeyframeIDs,
+            additive: shiftOrCmdHeld,
+            didDrag: false
+        )
     }
 }
 

@@ -967,11 +967,36 @@ export function deserializePersistedState(
   }
 
   const partEnabled = { ...base.partEnabled };
+  const mirrorSourceFor = (slot: PuppetPartSlot): PuppetPartSlot | null => {
+    switch (slot) {
+      case "rightEyeOpen": return "eyesOpen";
+      case "rightEyeClosed": return "eyesClosed";
+      case "rightBrows": return "browsOverlay";
+      case "rightFoot": return "leftFoot";
+      case "rightHand": return "leftHand";
+      case "rightHandBack": return "leftHandBack";
+      case "rightUpperArm": return "leftUpperArm";
+      case "rightForearm": return "leftForearm";
+      case "rightThigh": return "leftThigh";
+      case "rightShin": return "leftShin";
+      default: return null;
+    }
+  };
   for (const slot of ALL_PUPPET_SLOTS) {
-    if (raw.partEnabled && slot in raw.partEnabled) {
+    const hasImg = Boolean(partDataUrls[slot]);
+    if (raw.embeddedImagesBase64) {
+      if (hasImg) {
+        partEnabled[slot] =
+          raw.partEnabled && slot in raw.partEnabled ? Boolean(raw.partEnabled[slot]) : true;
+      } else {
+        // Never leave missing slots enabled (e.g. an unmapped tail!), except valid mirrored right limbs
+        const ms = mirrorSourceFor(slot);
+        partEnabled[slot] = Boolean(
+          ms && partDataUrls[ms] && raw.partEnabled && raw.partEnabled[slot] === true,
+        );
+      }
+    } else if (raw.partEnabled && slot in raw.partEnabled) {
       partEnabled[slot] = Boolean(raw.partEnabled[slot]);
-    } else if (raw.embeddedImagesBase64) {
-      partEnabled[slot] = Boolean(partDataUrls[slot]);
     }
   }
 
@@ -1163,9 +1188,9 @@ export function usePuppetStore(): PuppetStore {
     for (const slot of ALL_PUPPET_SLOTS) {
       const url = rig.partDataUrls[slot];
       if (!url) {
+        delete loadedUrlsRef.current[slot];
         if (imagesRef.current[slot]) {
           delete imagesRef.current[slot];
-          delete loadedUrlsRef.current[slot];
           setImageVersion((v) => v + 1);
         }
         continue;
@@ -1493,7 +1518,13 @@ export function usePuppetStore(): PuppetStore {
       const parsed = JSON.parse(text) as PuppetPersistedRigState;
       const baseName = file.name.replace(/\.puppet\.json$/i, "").replace(/\.json$/i, "");
       updateRig((prev) => {
-        const next = deserializePersistedState(parsed, prev);
+        // Always start from a clean blank rig when loading a packaged character file
+        // so missing parts (e.g. tail, pelvis, extras) NEVER leak from the previous character!
+        const hasImages =
+          parsed.embeddedImagesBase64 &&
+          Object.keys(parsed.embeddedImagesBase64).length > 0;
+        const cleanBase = hasImages ? createBlankPuppetState(baseName) : prev;
+        const next = deserializePersistedState(parsed, cleanBase);
         if (!parsed.characterName) next.characterName = baseName;
         return next;
       }, true);

@@ -879,9 +879,10 @@ public final class PuppetController: ObservableObject {
         )
 
         let hasEmbeddedBundle = (state.embeddedImagesBase64 != nil && !(state.embeddedImagesBase64?.isEmpty ?? true))
-        if hasEmbeddedBundle {
-            // Wipe all demo or previously cached sprites so missing slots in the saved character
-            // (e.g. no pelvis, no nose, no mouthOh) NEVER inherit old parts from another character!
+        let hasExternalImages = !state.customImagePaths.isEmpty
+        if hasEmbeddedBundle || hasExternalImages {
+            // Wipe all demo or previously cached sprites so missing slots in the loaded character
+            // (e.g. no tail, no pelvis, no nose) NEVER inherit old parts from another character!
             clearAllPartGraphics(deleteDiskCache: true)
         }
 
